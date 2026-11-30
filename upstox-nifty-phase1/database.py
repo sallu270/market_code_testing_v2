@@ -13,11 +13,25 @@ class MarketDatabase:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._connection = sqlite3.connect(
-            str(path),
-            check_same_thread=False,
-            timeout=30,
-        )
+        
+        print(f"[DATABASE] Connecting to {path.name}...")
+        try:
+            self._connection = sqlite3.connect(
+                str(path),
+                check_same_thread=False,
+                timeout=5,
+            )
+            # Fast ping check to verify lock availability
+            self._connection.execute("SELECT 1;").fetchone()
+            print(f"[DATABASE] Connected successfully to {path.name}.")
+        except (sqlite3.OperationalError, sqlite3.DatabaseError) as exc:
+            print("\n" + "=" * 68)
+            print(f"[DATABASE ERROR] Could not connect to '{path.name}': {exc}")
+            print(f"Reason: Database is locked by another running process or taking too long.")
+            print("Fix: Close any existing running bot process, or rename DATABASE_NAME in .env")
+            print("=" * 68 + "\n")
+            raise SystemExit(1)
+
         self._connection.row_factory = sqlite3.Row
         self._tick_count: int = 0
         self._last_commit_time: float = time.time()
@@ -35,10 +49,14 @@ class MarketDatabase:
 
     def _configure(self) -> None:
         with self._lock:
-            self._connection.execute("PRAGMA journal_mode=WAL;")
-            self._connection.execute("PRAGMA synchronous=NORMAL;")
-            self._connection.execute("PRAGMA foreign_keys=ON;")
-            self._connection.commit()
+            try:
+                self._connection.execute("PRAGMA journal_mode=WAL;")
+                self._connection.execute("PRAGMA synchronous=NORMAL;")
+                self._connection.execute("PRAGMA foreign_keys=ON;")
+                self._connection.commit()
+            except sqlite3.OperationalError as exc:
+                print(f"[DATABASE ERROR] Failed configuring database: {exc}")
+                raise SystemExit(1)
 
     def _create_schema(self) -> None:
         with self._lock:
@@ -69,9 +87,6 @@ class MarketDatabase:
 
                 CREATE INDEX IF NOT EXISTS idx_ticks_instrument_time
                     ON ticks(instrument_key, exchange_timestamp_ms DESC);
-
-                CREATE INDEX IF NOT EXISTS idx_ticks_exchange_time
-                    ON ticks(exchange_timestamp_ms DESC);
 
                 CREATE TABLE IF NOT EXISTS candles_1m (
                     instrument_key TEXT NOT NULL,
