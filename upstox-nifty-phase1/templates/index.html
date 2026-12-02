@@ -16,7 +16,7 @@
     <header class="dashboard-header">
       <div class="header-left">
         <h1 class="dashboard-title">Sum Signal &amp; Positive Tick Dashboard</h1>
-        <p class="dashboard-subtitle">53 Underlyings (3 Indices ATM &plusmn; 10 [42 Options] + 50 NIFTY Stocks ATM &plusmn; 5 [22 Options]) &middot; Score = CE % &minus; PE % &middot; 09:15 Baseline</p>
+        <p class="dashboard-subtitle">53 Underlyings (3 Indices ATM + 10 ITM [22 Options, NO OTM] + 50 NIFTY Stocks ATM + 5 ITM [12 Options, NO OTM]) &middot; Pure WebSocket LTP &middot; 09:15 Baseline</p>
       </div>
       <div class="header-right">
         <div class="status-pill status-feed" id="feed-status-pill">
@@ -31,6 +31,7 @@
           <button class="btn btn-sm btn-outline" id="btn-export-baseline-proof" title="Download 09:16 Baseline Proof CSV">📥 09:16 Proof CSV</button>
           <button class="btn btn-sm btn-outline" id="btn-re-eval" title="Trigger instant evaluation">Evaluate</button>
           <button class="btn btn-sm btn-danger" id="btn-emergency-exit" title="Emergency squareoff all positions">Exit All</button>
+          <button class="btn btn-sm btn-danger" id="btn-stop-bot" title="Gracefully stop WebSocket feeds, flush SQLite DB & stop bot">🛑 Stop Bot</button>
         </div>
       </div>
     </header>
@@ -82,7 +83,7 @@
         <div class="section-header">
           <div class="section-title-wrap">
             <h2 class="section-title">Indices &middot; Sum Signal Strategy (Score = CE % - PE %)</h2>
-            <span class="section-meta">ATM &plusmn; 10 strikes (42 options per index) &middot; 09:15 Baseline Sum &middot; 5-Min Confirmation</span>
+            <span class="section-meta">ATM + 10 ITM per side (22 options per index, NO OTM) &middot; 09:15 Baseline LTP Sum &middot; 10s/20s Confirmation</span>
           </div>
         </div>
         <div class="table-card">
@@ -90,8 +91,8 @@
             <thead>
               <tr>
                 <th class="col-inst text-left">INSTRUMENT<br><span class="th-sub">NAME &middot; SPOT &middot; ATM</span></th>
-                <th colspan="3" class="col-grp-ce text-center">CALLS (CE) &middot; 21 STRIKES (ATM &plusmn; 10)</th>
-                <th colspan="3" class="col-grp-pe text-center">PUTS (PE) &middot; 21 STRIKES (ATM &plusmn; 10)</th>
+                <th colspan="3" class="col-grp-ce text-center">CALLS (CE) &middot; 11 STRIKES (ATM + 10 ITM)</th>
+                <th colspan="3" class="col-grp-pe text-center">PUTS (PE) &middot; 11 STRIKES (ATM + 10 ITM)</th>
                 <th class="col-grp-sig text-center">SIGNAL &amp; SCORE</th>
                 <th colspan="3" class="col-grp-dec text-center">CONFIRMATION &amp; DECISION</th>
               </tr>
@@ -162,12 +163,12 @@
       <!-- Section 3: Split Grid: Strike Detail (ATM ±5) + Alerts -->
       <div class="grid-split-2">
 
-        <!-- Left: Strike Detail Table (ATM ±5) -->
+        <!-- Left: Strike Detail Table (ATM + ITM Only, NO OTM) -->
         <div class="card card-strike-detail">
           <div class="card-header">
             <div class="card-title-wrap">
-              <h3 class="card-title" id="strike-table-title">NIFTY 50 &middot; ATM &plusmn; 5 Strike Basket (11 CE + 11 PE = 22 Strikes)</h3>
-              <span class="card-meta">Unified 09:15:00 Baseline (ATM &plusmn; 5: 5 ITM, 1 ATM, 5 OTM) &middot; Exact Match to Basket Sum</span>
+              <h3 class="card-title" id="strike-table-title">NIFTY 50 &middot; ATM + 10 ITM Strike Basket (11 CE + 11 PE = 22 Strikes, NO OTM)</h3>
+              <span class="card-meta">Unified 09:15:00 Baseline (ATM + ITM Only, ZERO OTM) &middot; Pure Live WebSocket LTP</span>
             </div>
             <div class="index-tabs" id="strike-index-tabs">
               <button class="tab-btn active" data-index="NSE_INDEX|Nifty 50">NIFTY</button>
@@ -179,9 +180,9 @@
             <table class="data-table" id="table-strikes">
               <thead>
                 <tr>
-                  <th colspan="3" class="col-grp-ce text-center">CALLS (CE) &middot; 11 STRIKES (ATM &plusmn; 5)</th>
+                  <th colspan="3" class="col-grp-ce text-center">CALLS (CE) &middot; ATM + ITM</th>
                   <th class="col-strike text-center">STRIKE</th>
-                  <th colspan="3" class="col-grp-pe text-center">PUTS (PE) &middot; 11 STRIKES (ATM &plusmn; 5)</th>
+                  <th colspan="3" class="col-grp-pe text-center">PUTS (PE) &middot; ATM + ITM</th>
                 </tr>
                 <tr class="sub-headers">
                   <th class="text-right">09:15 BASE (₹)</th>
@@ -221,7 +222,7 @@
         <div class="section-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
           <div class="section-title-wrap">
             <h2 class="section-title">NIFTY 50 Stocks &middot; Live Score Ranking (Rank 1&ndash;50 &middot; Score = CE % &minus; PE %)</h2>
-            <span class="section-meta" id="stock-ranking-meta">Evaluated every second using Mid-Price (Bid+Ask)/2 &middot; Illiquid strikes (&gt;5% spread / &lt;₹5) skipped</span>
+            <span class="section-meta" id="stock-ranking-meta">Evaluated every 1s using Pure Live WebSocket LTP &middot; ATM + 5 ITM (6 CE + 6 PE = 12 Options, NO OTM)</span>
           </div>
           <div class="index-tabs" id="stock-rank-filter-tabs">
             <button class="tab-btn active" data-filter="ALL">ALL (<span id="lbl-stock-count">0</span>)</button>
@@ -236,13 +237,13 @@
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
               <strong class="text-green font-bold">📈 Confirmed Top <span id="heading-count-bullish">3</span> Bullish Stocks (Rank &rarr; CE Buy)</strong>
             </div>
-            <div id="top-bullish-list" class="text-dim font-mono text-xs">Awaiting 300s confirmed bullish stocks...</div>
+            <div id="top-bullish-list" class="text-dim font-mono text-xs">Awaiting 10s confirmed bullish stocks...</div>
           </div>
           <div class="card" style="padding: 12px 16px;">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
               <strong class="text-red font-bold">📉 Confirmed Top <span id="heading-count-bearish">3</span> Bearish Stocks (Rank &rarr; PE Buy)</strong>
             </div>
-            <div id="top-bearish-list" class="text-dim font-mono text-xs">Awaiting 300s confirmed bearish stocks...</div>
+            <div id="top-bearish-list" class="text-dim font-mono text-xs">Awaiting 10s confirmed bearish stocks...</div>
           </div>
         </div>
 
@@ -272,7 +273,7 @@
       <section class="rules-section">
         <div class="section-header">
           <div class="section-title-wrap">
-            <h3 class="section-title">Strategy Reference &middot; Dual Strategy Execution (53 Underlyings &middot; Indices ATM &plusmn; 10 &middot; Stocks ATM &plusmn; 5)</h3>
+            <h3 class="section-title">Strategy Reference &middot; Dual Strategy Execution (53 Underlyings &middot; Indices ATM + 10 ITM &middot; Stocks ATM + 5 ITM &middot; NO OTM)</h3>
             <span class="section-meta">Path 1 (09:15 Positive Tick) &amp; Path 2 (09:15 Sum Signal Score = CE % &minus; PE %)</span>
           </div>
         </div>
@@ -280,14 +281,14 @@
 
           <!-- Card 1: Basket & Score Ranking -->
           <div class="rule-card">
-            <h4 class="rule-card-title">Indices ATM &plusmn; 10 &amp; Stocks ATM &plusmn; 5 Basket</h4>
+            <h4 class="rule-card-title">Indices ATM + 10 ITM &amp; Stocks ATM + 5 ITM (NO OTM)</h4>
             <div class="rules-list">
-              <div class="rule-item"><span>Indices Basket: <strong>21 CE + 21 PE = 42 Options (ATM &plusmn; 10)</strong></span></div>
-              <div class="rule-item"><span>Stocks Basket: <strong>11 CE + 11 PE = 22 Options (ATM &plusmn; 5)</strong></span></div>
-              <div class="rule-item text-cyan"><span>Stocks Quote: <strong>Mid-Price (Bid+Ask)/2 &middot; Skip &gt;5% Spread / &lt;₹5</strong></span></div>
+              <div class="rule-item"><span>Indices Basket: <strong>11 CE + 11 PE = 22 Options (ATM + 10 ITM, NO OTM)</strong></span></div>
+              <div class="rule-item"><span>Stocks Basket: <strong>6 CE + 6 PE = 12 Options (ATM + 5 ITM, NO OTM)</strong></span></div>
+              <div class="rule-item text-cyan"><span>Pricing Feed: <strong>Pure Live WebSocket LTP (Direct Ask/LTP Fill)</strong></span></div>
               <div class="rule-item"><span>CE % = ((&Sigma;CE_live &minus; &Sigma;CE_0915) / &Sigma;CE_0915) &times; 100</span></div>
               <div class="rule-item"><span>PE % = ((&Sigma;PE_live &minus; &Sigma;PE_0915) / &Sigma;PE_0915) &times; 100</span></div>
-              <div class="rule-item font-bold text-bright"><span>Score = CE % &minus; PE % (50 Stocks Ranked 1&ndash;50 Every Second)</span></div>
+              <div class="rule-item font-bold text-bright"><span>Score = CE % &minus; PE % (50 Stocks Ranked 1&ndash;50 Every 1s)</span></div>
             </div>
           </div>
 
@@ -295,10 +296,10 @@
           <div class="rule-card">
             <h4 class="rule-card-title">Path 1: 09:15 Positive Tick (Decoupled)</h4>
             <div class="rules-list">
-              <div class="rule-item"><span>09:00 &ndash; 09:14:55: <strong>Pre-market ATM &plusmn; 5 snapshot monitor</strong></span></div>
+              <div class="rule-item"><span>09:00 &ndash; 09:14:55: <strong>Pre-market ATM + 5 ITM snapshot (12 Options, NO OTM)</strong></span></div>
               <div class="rule-item text-cyan"><span>09:14:55: <strong>Strict non-zero live reference locked (No prev_close)</strong></span></div>
-              <div class="rule-item text-green font-bold"><span>09:15:00: <strong>First positive tick triggers entry &lt;200ms</strong></span></div>
-              <div class="rule-item text-gold"><span>Entry Selection: <strong>ITM 2 (Configurable) &middot; ₹50&ndash;₹2,500 Filter</strong></span></div>
+              <div class="rule-item text-green font-bold"><span>09:15:00: <strong>First positive tick triggers direct ITM Ask/LTP entry &lt;1ms</strong></span></div>
+              <div class="rule-item text-gold"><span>Entry Selection: <strong>Direct Pre-Mapped ITM Strike (No Filter Overhead)</strong></span></div>
               <div class="rule-item font-bold"><span>Stop-Loss: <strong>-20%</strong> | Profit Target: <strong>+40%</strong></span></div>
               <div class="rule-footer-note">09:14:55 prices verified non-zero or flagged MISSING_091455.</div>
             </div>
@@ -306,14 +307,14 @@
 
           <!-- Card 3: Strategy 2: Path 2 (Sum Signal Live % Momentum) -->
           <div class="rule-card">
-            <h4 class="rule-card-title">Path 2: Live % Momentum &amp; Trailing SL</h4>
+            <h4 class="rule-card-title">Path 2: Live % Momentum &amp; Unlimited Re-Entry</h4>
             <div class="rules-list">
               <div class="rule-item rule-ce"><span>CE % &gt; +2.0% &amp; PE % &lt; -2.0% &rarr; <strong>CE Buy</strong></span></div>
               <div class="rule-item rule-pe"><span>PE % &gt; +2.0% &amp; CE % &lt; -2.0% &rarr; <strong>PE Buy</strong></span></div>
-              <div class="rule-item text-green"><span>Filter: <strong>Independent per-symbol 300s Continuous Hold</strong></span></div>
-              <div class="rule-item text-gold"><span>Strike Selection: <strong>ITM 2 (Default) &middot; ₹50&ndash;₹2,500 Filter</strong></span></div>
-              <div class="rule-item text-cyan"><span>Trailing SL: <strong>Cost @ +5% | +2% Trail per +3% Gain</strong></span></div>
-              <div class="rule-item text-red font-bold"><span>Cutoff: <strong>14:45 IST</strong> | Squareoff: <strong>15:15:00 IST</strong></span></div>
+              <div class="rule-item text-green"><span>Filter: <strong>Independent per-symbol 10s / 20s Continuous Hold</strong></span></div>
+              <div class="rule-item text-gold"><span>Strike Selection: <strong>Strict ITM Only (ITM 2 default, ZERO OTM)</strong></span></div>
+              <div class="rule-item text-cyan"><span>Trailing SL: <strong>Cost @ +5% | +2% Trail per +3% Gain (No Cooldown)</strong></span></div>
+              <div class="rule-item text-red font-bold"><span>Cutoff: <strong>14:45 IST</strong> | Squareoff &amp; CSV: <strong>15:15:00 IST</strong></span></div>
             </div>
           </div>
 
@@ -421,15 +422,15 @@
               </div>
               <div class="guard-item">
                 <span class="guard-label">Basket Coverage:</span>
-                <span class="guard-val text-blue font-mono font-bold">Indices: 42 Options (ATM &plusmn; 10) &middot; Stocks: 22 Options (ATM &plusmn; 5)</span>
+                <span class="guard-val text-blue font-mono font-bold">Indices: 22 Options (ATM + 10 ITM, NO OTM) &middot; Stocks: 12 Options (ATM + 5 ITM, NO OTM)</span>
               </div>
               <div class="guard-item">
                 <span class="guard-label">Strike &amp; Premium Filter:</span>
-                <span class="guard-val text-gold font-mono font-bold" id="guard-strike-filter">ITM 2 (Default) &middot; ₹50 &ndash; ₹2,500 Premium Band</span>
+                <span class="guard-val text-gold font-mono font-bold" id="guard-strike-filter">ITM 2 (Default, ZERO OTM) &middot; ₹50 &ndash; ₹2,500 Premium Band</span>
               </div>
               <div class="guard-item">
                 <span class="guard-label">Whipsaw Filter:</span>
-                <span class="guard-val text-green font-mono font-bold" id="guard-whipsaw">300s (5-Min Continuous Hold per Underlying)</span>
+                <span class="guard-val text-green font-mono font-bold" id="guard-whipsaw">10s (Independent Continuous Hold per Underlying)</span>
               </div>
               <div class="guard-item">
                 <span class="guard-label">Stop-Loss &amp; Target:</span>
@@ -478,9 +479,9 @@
               </div>
               <div class="row-right">
                 <div class="pill-group" id="pill-group-whipsaw">
-                  <button class="pill-btn btn-cfg-pill" data-cfg="whipsaw_sec" data-val="180">180s (3m)</button>
-                  <button class="pill-btn btn-cfg-pill active" data-cfg="whipsaw_sec" data-val="300">300s (5m)</button>
-                  <button class="pill-btn btn-cfg-pill" data-cfg="whipsaw_sec" data-val="600">600s (10m)</button>
+                  <button class="pill-btn btn-cfg-pill active" data-cfg="whipsaw_sec" data-val="10">10s</button>
+                  <button class="pill-btn btn-cfg-pill" data-cfg="whipsaw_sec" data-val="20">20s</button>
+                  <button class="pill-btn btn-cfg-pill" data-cfg="whipsaw_sec" data-val="30">30s</button>
                 </div>
               </div>
             </div>
@@ -529,8 +530,8 @@
         <div class="settings-card" style="margin-top: 24px;">
           <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
             <div>
-              <h3 class="settings-card-title">🔒 09:14:55 Pre-Market Locked Baseline &amp; 09:16 Proof (ATM &plusmn; 10 &middot; 42 Options)</h3>
-              <p class="settings-card-sub">Exact snapshot of ATM &plusmn; 10 options (21 CE + 21 PE = 42 contracts) locked at 09:14:55 IST and unified 09:15:00 baseline (strictly non-zero).</p>
+              <h3 class="settings-card-title">🔒 09:14:55 Pre-Market Locked Baseline &amp; 09:16 Proof (ATM + 5 ITM &middot; 12 Options, NO OTM)</h3>
+              <p class="settings-card-sub">Exact snapshot of ATM + 5 ITM options (6 CE + 6 PE = 12 contracts, NO OTM) locked at 09:14:55 IST for Path 1 &amp; unified 09:15:00 baseline.</p>
             </div>
             <div style="display: flex; align-items: center; gap: 12px;">
               <button class="btn btn-sm btn-outline" id="btn-download-baseline-proof" title="Download full 09:16 Baseline Proof CSV for all 53 underlyings">📥 Download 09:16 Proof CSV</button>
@@ -728,7 +729,7 @@
                 <th class="text-right">CE BASKET % (PREV &rarr; NOW)</th>
                 <th class="text-right">PE BASKET % (PREV &rarr; NOW)</th>
                 <th class="text-center">CE % vs PE % MOMENTUM</th>
-                <th class="text-center" style="width: 220px;">SIGNAL &amp; 5-MIN HOLD</th>
+                <th class="text-center" style="width: 220px;">SIGNAL &amp; HOLD</th>
               </tr>
             </thead>
             <tbody id="tbody-momentum-journal">

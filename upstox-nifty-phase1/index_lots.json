@@ -1,7 +1,7 @@
 {
   "index_lots": {
     "NSE_INDEX|Nifty 50": 1,
-    "NSE_INDEX|Nifty Bank": 2,
+    "NSE_INDEX|Nifty Bank": 1,
     "BSE_INDEX|SENSEX": 1
   },
   "index_enabled": {
@@ -17,6 +17,6 @@
   "entry_itm_depth": 2,
   "min_entry_premium": 50.0,
   "max_entry_premium": 2500.0,
-  "whipsaw_sec": 300.0,
-  "allow_double_exposure": false
+  "whipsaw_sec": 10.0,
+  "allow_double_exposure": true
 }

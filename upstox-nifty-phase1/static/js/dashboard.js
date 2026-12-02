@@ -158,9 +158,9 @@
 
       let holdBadge = '<span class="text-dim">-</span>';
       if (idx.confirmed_signal) {
-        holdBadge = `<span class="gate-pass font-bold">CONFIRMED (${Math.round(idx.whipsaw_sec || 300)}s)</span>`;
+        holdBadge = `<span class="gate-pass font-bold">CONFIRMED (${Math.round(idx.whipsaw_sec || 10)}s)</span>`;
       } else if (idx.hold_elapsed_sec > 0) {
-        holdBadge = `<span class="text-cyan font-bold">${Math.round(idx.hold_elapsed_sec)}s / ${Math.round(idx.whipsaw_sec || 300)}s</span>`;
+        holdBadge = `<span class="text-cyan font-bold">${Math.round(idx.hold_elapsed_sec)}s / ${Math.round(idx.whipsaw_sec || 10)}s</span>`;
       }
 
       let decBadge = '<span class="text-dim">No trade</span>';
@@ -212,7 +212,7 @@
 
     if (elStrikeTitle) {
       const isStock = !indexName.includes('NIFTY') && !indexName.includes('SENSEX');
-      const basketLabel = isStock ? 'ATM &plusmn; 5 Strike Basket (11 CE + 11 PE = 22 Strikes)' : 'ATM &plusmn; 10 Strike Basket (21 CE + 21 PE = 42 Strikes)';
+      const basketLabel = isStock ? 'ATM + 5 ITM Strike Basket (6 CE + 6 PE = 12 Strikes, NO OTM)' : 'ATM + 10 ITM Strike Basket (11 CE + 11 PE = 22 Strikes, NO OTM)';
       elStrikeTitle.innerHTML = `${indexName} &middot; ${basketLabel}`;
     }
 
@@ -284,7 +284,7 @@
 
     const contracts = idxInfo.contracts || [];
     if (!contracts.length) {
-      tbodyLockedBaseline.innerHTML = `<tr><td colspan="9" class="text-center text-muted" style="padding: 20px;">Planning ATM &plusmn; 10 contracts (21 CE + 21 PE = 42 Options)...</td></tr>`;
+      tbodyLockedBaseline.innerHTML = `<tr><td colspan="9" class="text-center text-muted" style="padding: 20px;">Planning ATM + 5 ITM contracts (6 CE + 6 PE = 12 Options, NO OTM)...</td></tr>`;
       return;
     }
 
@@ -397,9 +397,9 @@
           ? `<span class="bu-badge bu-lb font-bold">🎯 CE BUY CONFIRMED</span>`
           : `<span class="bu-badge bu-sb font-bold">🎯 PE BUY CONFIRMED</span>`;
       } else if (e.raw_signal === 'CE Buy') {
-        sigBadge = `<span class="bu-badge bu-lb">CE Buy (${e.hold_sec || 0}s/300s)</span>`;
+        sigBadge = `<span class="bu-badge bu-lb">CE Buy (${e.hold_sec || 0}s/10s)</span>`;
       } else if (e.raw_signal === 'PE Buy') {
-        sigBadge = `<span class="bu-badge bu-sb">PE Buy (${e.hold_sec || 0}s/300s)</span>`;
+        sigBadge = `<span class="bu-badge bu-sb">PE Buy (${e.hold_sec || 0}s/10s)</span>`;
       }
 
       const idxCls = e.name.includes('BANK') ? 'text-purple' : (e.name.includes('SENSEX') ? 'text-amber' : 'text-cyan');
@@ -694,7 +694,7 @@
 
     if (elBullList) {
       if (!topBullish || !topBullish.length) {
-        elBullList.innerHTML = '<span class="text-dim">Awaiting 300s confirmed bullish stocks...</span>';
+        elBullList.innerHTML = '<span class="text-dim">Awaiting 10s confirmed bullish stocks...</span>';
       } else {
         elBullList.innerHTML = topBullish.map(s =>
           `<span class="bu-badge bu-lb" style="margin: 2px 4px 2px 0; display: inline-block;">#${s.rank} ${s.symbol} (Score +${Number(s.score || 0).toFixed(2)} | CE ${Number(s.ce_pct || 0).toFixed(2)}%)</span>`
@@ -704,7 +704,7 @@
 
     if (elBearList) {
       if (!topBearish || !topBearish.length) {
-        elBearList.innerHTML = '<span class="text-dim">Awaiting 300s confirmed bearish stocks...</span>';
+        elBearList.innerHTML = '<span class="text-dim">Awaiting 10s confirmed bearish stocks...</span>';
       } else {
         elBearList.innerHTML = topBearish.map(s =>
           `<span class="bu-badge bu-sb" style="margin: 2px 4px 2px 0; display: inline-block;">#${s.rank} ${s.symbol} (Score ${Number(s.score || 0).toFixed(2)} | PE +${Number(s.pe_pct || 0).toFixed(2)}%)</span>`
@@ -738,7 +738,7 @@
         sigHtml = `<span class="bu-badge ${cls} font-bold">${r.confirmed_signal} (CONFIRMED)</span>`;
       } else if (r.raw_signal && r.raw_signal !== 'Neutral') {
         const cls = r.raw_signal === 'CE Buy' ? 'bu-lb' : 'bu-sb';
-        sigHtml = `<span class="bu-badge ${cls}">${r.raw_signal} (${Math.round(r.hold_elapsed_sec || 0)}s/${Math.round(r.whipsaw_sec || 300)}s)</span>`;
+        sigHtml = `<span class="bu-badge ${cls}">${r.raw_signal} (${Math.round(r.hold_elapsed_sec || 0)}s/${Math.round(r.whipsaw_sec || 10)}s)</span>`;
       }
       const statusHtml = r.has_position
         ? '<span class="badge-status-open">IN POSITION</span>'
@@ -912,6 +912,22 @@
       showFeedback('Exit error: ' + err.message, true);
     }
   });
+
+  const btnStopBot = document.getElementById('btn-stop-bot');
+  if (btnStopBot) {
+    btnStopBot.addEventListener('click', async () => {
+      if (!confirm('Stop the trading bot cleanly and save SQLite database?')) return;
+      btnStopBot.disabled = true;
+      btnStopBot.textContent = 'Stopping...';
+      try {
+        await fetch('/api/system/shutdown', { method: 'POST' });
+        showFeedback('Bot stopped gracefully. Database saved cleanly.');
+        btnStopBot.textContent = 'Bot Stopped';
+      } catch (err) {
+        showFeedback('Shutdown signal sent (' + err.message + ')');
+      }
+    });
+  }
 
   // 14. Top-level Application Tabs (Live Dashboard vs Trade Book vs Activity Logs vs Bot Settings)
   const navBtnDash = document.getElementById('nav-btn-dashboard');
