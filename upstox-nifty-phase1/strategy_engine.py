@@ -112,6 +112,8 @@ class GapEntryStrategyEngine:
         self._last_index_eval_ts: float = 0.0
         self._last_stock_rank_ts: float = 0.0
         self._last_rank_emit_ts: float = 0.0
+        self.exchange_clock_offset_ms: float = 0.0
+        self._clock_offset_samples: int = 0
 
         # Daily Upstox Instruments Master (single download, dynamic official exchange lot sizes)
         self.instruments_master = UpstoxInstrumentsMaster(base_dir)
@@ -169,7 +171,8 @@ class GapEntryStrategyEngine:
         self.lock_time: str = "09:14:55"
         self.market_open_time: str = "09:15:00"
         self.snapshot_time: str = "09:15:00"
-        self.entry_start_time: str = "09:18:00"
+        self.entry_start_time: str = "09:15:05"
+        self.path1_end_time: str = "09:18:00"
         self.entry_end_time: str = "14:45:00"
         self.squareoff_time: str = "15:15:00"
 
@@ -371,10 +374,11 @@ class GapEntryStrategyEngine:
                         self.lock_contracts(underlying_key=ukey)
                         self.take_snapshot(underlying_key=ukey)
                         idx_st["state"] = "ARMED"
-                        idx_st["path1_done"] = True
-                        if ukey == NIFTY_KEY:
-                            self.path1_done = True
-                        LOGGER.info("Auto-armed index %s on startup at spot %.2f (Path 1 marked completed for mid-day start)", ukey, spot)
+                        if now_time_hms >= self.path1_end_time:
+                            idx_st["path1_done"] = True
+                            if ukey == NIFTY_KEY:
+                                self.path1_done = True
+                        LOGGER.info("Auto-armed index %s on startup at spot %.2f (Path 2 Sum Signal active)", ukey, spot)
                         self.add_alert(
                             "INDEX_ARMED",
                             f"{idx_st['name']}: ARMED at spot ₹{spot:.2f} (Mid-day start - Path 2 Sum Signal active)",
@@ -924,12 +928,16 @@ class GapEntryStrategyEngine:
         if existing and existing.get("baseline_prices"):
             st["baseline_prices"] = {k: float(v) for k, v in existing["baseline_prices"].items() if float(v or 0) > 0}
         else:
+            now_dt = self.exchange_now_dt()
+            today_open_ms = int(now_dt.replace(hour=9, minute=15, second=0, microsecond=0).timestamp() * 1000)
             st["baseline_prices"] = {}
             for k in l_keys:
                 c = self.hot_cache.get(k, {})
-                ltp_p = float(c.get("ltp") or 0.0)
-                # Strictly original WebSocket live LTP (no mid-price fallback, NEVER prev_close)
-                if ltp_p > 0.0:
+                ltp_p, valid_p = self._effective_option_price(
+                    c, is_stock=True, today_open_ms=today_open_ms, check_fresh_open=(self.re_eval_min_interval_sec > 0),
+                )
+                # Strictly post-09:15:00 original WebSocket live LTP (never yesterday cached 15:39:xx or prev_close)
+                if valid_p and ltp_p > 0.0:
                     st["baseline_prices"][k] = ltp_p
 
         self._recompute_unified_baseline_sums(st)
@@ -1373,6 +1381,8 @@ class GapEntryStrategyEngine:
                 idx_state = self.index_underlyings.get(ukey)
                 if not idx_state or not idx_state.get("enabled", True):
                     continue
+                if idx_state.get("premarket_locked_date") == today_s and idx_state.get("locked_keys"):
+                    continue
                 if idx_state.get("snapshot_taken") and idx_state.get("locked_keys"):
                     continue
 
@@ -1435,6 +1445,7 @@ class GapEntryStrategyEngine:
                     except Exception:
                         pass
 
+                idx_state["premarket_locked_date"] = today_s
                 idx_state["state"] = "LOCKED"
                 if ukey == NIFTY_KEY:
                     self.locked_keys = list(idx_state["locked_keys"])
@@ -1547,12 +1558,16 @@ class GapEntryStrategyEngine:
                 if restored_prices and len(restored_prices) >= len(basket_set) * 0.8:
                     idx_state["baseline_prices"] = restored_prices
                 else:
+                    now_dt = self.exchange_now_dt()
+                    today_open_ms = int(now_dt.replace(hour=9, minute=15, second=0, microsecond=0).timestamp() * 1000)
                     idx_state["baseline_prices"] = {}
                     for k in ce_b_keys + pe_b_keys:
                         c = self.hot_cache.get(k, {})
-                        ltp_v = float(c.get("ltp") or 0.0)
-                        # Strictly original WebSocket live LTP (never prev_close or mid-quote)
-                        if ltp_v > 0.0:
+                        ltp_v, valid_v = self._effective_option_price(
+                            c, is_stock=False, today_open_ms=today_open_ms, check_fresh_open=(self.re_eval_min_interval_sec > 0),
+                        )
+                        # Strictly post-09:15:00 original WebSocket live LTP (never yesterday 15:39:xx or prev_close)
+                        if valid_v and ltp_v > 0.0:
                             idx_state["baseline_prices"][k] = ltp_v
 
                 for k, bp in idx_state["baseline_prices"].items():
@@ -1622,15 +1637,28 @@ class GapEntryStrategyEngine:
         return None, False
 
     @staticmethod
-    def _effective_option_price(c: dict[str, Any], is_stock: bool = False, max_spread_pct: float = 0.0, min_prem: float = 0.0) -> tuple[float, bool]:
+    def _effective_option_price(
+        c: dict[str, Any],
+        is_stock: bool = False,
+        max_spread_pct: float = 0.0,
+        min_prem: float = 0.0,
+        today_open_ms: int = 0,
+        check_fresh_open: bool = False,
+    ) -> tuple[float, bool]:
         """
         Returns (live_ltp, is_valid).
         Strictly uses original WebSocket live LTP > 0 (no mid-price, no spread/penny filters, no OTM).
+        When check_fresh_open=True and last_trade_ms is present, rejects pre-09:15:00 stale cached ticks
+        so slow stocks only lock & backfill on genuine post-open live trades.
         """
         ltp = float(c.get("ltp") or 0.0)
-        if ltp > 0.0:
-            return ltp, True
-        return 0.0, False
+        if ltp <= 0.0:
+            return 0.0, False
+        if check_fresh_open and today_open_ms > 0:
+            lt_ms = c.get("last_trade_ms")
+            if lt_ms is not None and int(lt_ms) < today_open_ms:
+                return 0.0, False
+        return ltp, True
 
     def evaluate_sum_signal(
         self,
@@ -1650,8 +1678,10 @@ class GapEntryStrategyEngine:
         - Independent per-symbol confirmation timer (whipsaw_sec, default 300s).
         """
         with self._lock:
-            now_dt = datetime.now(IST)
+            now_dt = self.exchange_now_dt()
             now_time_hms = now_dt.strftime("%H:%M:%S")
+            today_open_ms = int(now_dt.replace(hour=9, minute=15, second=0, microsecond=0).timestamp() * 1000)
+            fresh_open_chk = (self.re_eval_min_interval_sec > 0 and not force)
             now_ts = time.time()
 
             idx_state, is_stock = self._get_underlying_state(underlying_key)
@@ -1691,7 +1721,7 @@ class GapEntryStrategyEngine:
                     if float(b_prices.get(k) or 0.0) <= 0.0:
                         c = self.hot_cache.get(k)
                         if c:
-                            eff_p, valid_p = self._effective_option_price(c, is_stock=is_stock)
+                            eff_p, valid_p = self._effective_option_price(c, is_stock=is_stock, today_open_ms=today_open_ms, check_fresh_open=fresh_open_chk)
                             if valid_p and eff_p > 0.0:
                                 b_prices[k] = eff_p
                                 idx_state.setdefault("baseline_prices", {})[k] = eff_p
@@ -1703,7 +1733,7 @@ class GapEntryStrategyEngine:
                 c = self.hot_cache.get(k)
                 if not c:
                     continue
-                eff_p, valid_p = self._effective_option_price(c, is_stock=is_stock)
+                eff_p, valid_p = self._effective_option_price(c, is_stock=is_stock, today_open_ms=today_open_ms, check_fresh_open=fresh_open_chk)
                 if not valid_p or eff_p <= 0.0:
                     continue
                 if has_per_strike_base:
@@ -1719,7 +1749,7 @@ class GapEntryStrategyEngine:
                 c = self.hot_cache.get(k)
                 if not c:
                     continue
-                eff_p, valid_p = self._effective_option_price(c, is_stock=is_stock)
+                eff_p, valid_p = self._effective_option_price(c, is_stock=is_stock, today_open_ms=today_open_ms, check_fresh_open=fresh_open_chk)
                 if not valid_p or eff_p <= 0.0:
                     continue
                 if has_per_strike_base:
@@ -1768,7 +1798,7 @@ class GapEntryStrategyEngine:
                         continue
                     c = self.hot_cache.get(k)
                     if c:
-                        eff_p, valid_p = self._effective_option_price(c, is_stock=is_stock)
+                        eff_p, valid_p = self._effective_option_price(c, is_stock=is_stock, today_open_ms=today_open_ms, check_fresh_open=fresh_open_chk)
                         if valid_p and eff_p > 0.0:
                             new_bp[k] = eff_p
                 if new_bp:
@@ -1890,31 +1920,31 @@ class GapEntryStrategyEngine:
                         if len(self.momentum_history) > 500:
                             self.momentum_history.pop(0)
 
-                if hasattr(self, "database") and self.database:
-                    try:
-                        log_rec = {
-                            "log_date": ist_now.strftime("%Y-%m-%d"),
-                            "timestamp_ist": ist_now.strftime("%H:%M:%S"),
-                            "timestamp_ms": int(now_ts * 1000),
-                            "underlying_key": underlying_key,
-                            "index_name": raw_n,
-                            "prev_ce_pct": prev_ce,
-                            "ce_pct": ce_pct,
-                            "delta_ce": delta_ce,
-                            "prev_pe_pct": prev_pe,
-                            "pe_pct": pe_pct,
-                            "delta_pe": delta_pe,
-                            "score": score,
-                            "raw_signal": raw_signal,
-                            "hold_sec": round(elapsed_sec),
-                            "confirmed": bool(confirmed),
-                        }
-                        if hasattr(self.database, "enqueue_momentum_log"):
-                            self.database.enqueue_momentum_log(log_rec)
-                        else:
-                            self.database.insert_momentum_log(log_rec)
-                    except Exception:
-                        pass
+                    if hasattr(self, "database") and self.database:
+                        try:
+                            log_rec = {
+                                "log_date": ist_now.strftime("%Y-%m-%d"),
+                                "timestamp_ist": ist_now.strftime("%H:%M:%S"),
+                                "timestamp_ms": int(now_ts * 1000),
+                                "underlying_key": underlying_key,
+                                "index_name": raw_n,
+                                "prev_ce_pct": prev_ce,
+                                "ce_pct": ce_pct,
+                                "delta_ce": delta_ce,
+                                "prev_pe_pct": prev_pe,
+                                "pe_pct": pe_pct,
+                                "delta_pe": delta_pe,
+                                "score": score,
+                                "raw_signal": raw_signal,
+                                "hold_sec": round(elapsed_sec),
+                                "confirmed": bool(confirmed),
+                            }
+                            if hasattr(self.database, "enqueue_momentum_log"):
+                                self.database.enqueue_momentum_log(log_rec)
+                            else:
+                                self.database.insert_momentum_log(log_rec)
+                        except Exception:
+                            pass
 
                 idx_state["_last_momentum_event"] = {
                     "ce_pct": ce_pct,
@@ -2287,7 +2317,7 @@ class GapEntryStrategyEngine:
     def evaluate_all_active_underlyings(self) -> list[dict[str, Any]]:
         """Evaluates all 53 underlyings (3 Indices + 50 NIFTY Stocks) strictly every 1 second."""
         trades: list[dict[str, Any]] = []
-        now_dt = datetime.now(IST)
+        now_dt = self.exchange_now_dt()
         now_hms = now_dt.strftime("%H:%M:%S")
         if not (self.entry_start_time <= now_hms < "15:30:00"):
             return trades
@@ -2315,10 +2345,14 @@ class GapEntryStrategyEngine:
         if not hasattr(self, "database") or not self.database:
             return None
         try:
-            logs = self.database.get_momentum_logs(date=tdate, limit=50000)
+            logs = self.database.get_momentum_logs(date=tdate, limit=200000)
         except Exception as exc:
             LOGGER.error("Failed reading momentum_logs for CSV export: %s", exc)
             return None
+
+        # Keep strictly Index rows in the Indices Momentum EOD CSV archive
+        index_keys = set(self.index_underlyings.keys())
+        logs = [r for r in logs if (r.get("underlying_key") in index_keys)]
 
         export_dir = Path("exports")
         export_dir.mkdir(parents=True, exist_ok=True)
@@ -2342,21 +2376,50 @@ class GapEntryStrategyEngine:
             return None
 
     # -------------------------------------------------------------------------
-    # Ingesting Real-Time Market Ticks
+    # Ingesting Real-Time Market Ticks & Exchange Clock Sync
     # -------------------------------------------------------------------------
+
+    def _update_exchange_clock_offset(self, tick: dict[str, Any]) -> int:
+        """
+        Synchronizes live clock offset from genuine fresh exchange ticks (ignoring yesterday 15:39:xx cached packets).
+        Returns raw exchange_timestamp_ms (0 if absent).
+        """
+        raw_exch_ms = int(tick.get("exchange_timestamp_ms") or 0)
+        if raw_exch_ms > 0 and self.re_eval_min_interval_sec > 0:
+            recv_ms = int(tick.get("received_timestamp_ms") or (time.time() * 1000.0))
+            delta_ms = float(raw_exch_ms - recv_ms)
+            # Only calibrate from live ticks within +-15 seconds of wall clock (blocks 15:39:xx yesterday data)
+            if abs(delta_ms) <= 15000.0:
+                if self._clock_offset_samples == 0:
+                    self.exchange_clock_offset_ms = delta_ms
+                else:
+                    self.exchange_clock_offset_ms = (0.8 * self.exchange_clock_offset_ms) + (0.2 * delta_ms)
+                self._clock_offset_samples += 1
+        return raw_exch_ms
+
+    def exchange_now_dt(self) -> datetime:
+        """Returns current IST datetime aligned to live exchange clock offset."""
+        base_dt = datetime.now(IST)
+        if self.re_eval_min_interval_sec == 0.0:
+            return base_dt
+        offset_ms = float(getattr(self, "exchange_clock_offset_ms", 0.0) or 0.0)
+        if offset_ms == 0.0:
+            return base_dt
+        return datetime.fromtimestamp((base_dt.timestamp() * 1000.0 + offset_ms) / 1000.0, IST)
 
     def on_tick(self, tick: dict[str, Any]) -> dict[str, Any] | None:
         """
         Ingests every incoming tick from WebSocket.
         1. If spot index tick: updates spot, auto-plans, checks schedule clocks.
-        2. If locked contract tick: updates hot cache, re-evaluates OI build-up table.
+        2. If locked contract tick: updates hot cache, triggers Strategy 1 & Strategy 2.
         """
         t_recv_perf = time.perf_counter()
         inst_key = str(tick.get("instrument_key") or "")
         ltp = float(tick.get("ltp") or 0.0)
-        ts_ms = int(tick.get("exchange_timestamp_ms") or tick.get("received_timestamp_ms") or time.time() * 1000)
+        raw_exch_ms = self._update_exchange_clock_offset(tick)
+        ts_ms = int(raw_exch_ms or tick.get("received_timestamp_ms") or time.time() * 1000)
 
-        now_dt = datetime.now(IST)
+        now_dt = self.exchange_now_dt()
         now_time_hms = now_dt.strftime("%H:%M:%S")
         # In replay/test mode (re_eval_min_interval_sec == 0), honor explicit tick ISO timestamp if provided
         if self.re_eval_min_interval_sec == 0.0 and isinstance(tick.get("timestamp"), str) and "T" in tick["timestamp"]:
@@ -2651,7 +2714,7 @@ class GapEntryStrategyEngine:
             # =========================================================================
             # STRATEGY 1: FIRST POSITIVE TICK EVALUATION (09:15 -> 09:18, ATM + 5 ITM only, NO OTM)
             # =========================================================================
-            if self.re_eval_min_interval_sec > 0 and now_time_hms >= self.entry_start_time:
+            if self.re_eval_min_interval_sec > 0 and now_time_hms >= self.path1_end_time:
                 idx_st["path1_done"] = True
                 if idx_key == NIFTY_KEY:
                     self.path1_done = True
@@ -2663,6 +2726,11 @@ class GapEntryStrategyEngine:
                     if inst_key not in p1_set:
                         return None
 
+                # Zero-PC-Clock-Dependence Guard: in live mode require genuine post-open exchange tick (>= 09:15:00.000 today)
+                today_open_ms = int(now_dt.replace(hour=9, minute=15, second=0, microsecond=0).timestamp() * 1000)
+                if self.re_eval_min_interval_sec > 0 and raw_exch_ms < today_open_ms:
+                    return None
+
                 ref = entry.get("ref_ltp")
                 ref_src = entry.get("ref_source")
                 if ref is None or float(ref or 0.0) <= 0.0 or ref_src == "MISSING_091455":
@@ -2673,7 +2741,7 @@ class GapEntryStrategyEngine:
                         entry["ref_source"] = "initial_tick"
                     return None
 
-                # Rule R8: Fresh trade strictly above real non-zero ref_ltp -> direct ITM entry at live ask (no band/spread loop)
+                # Rule R8: Fresh post-open trade strictly above ref_ltp -> direct immediate entry on THIS ticking contract (Option 1)
                 if ltp > float(ref):
                     chosen_side = entry.get("side") or ("CE" if "CE" in entry.get("trading_symbol", "") else "PE")
                     LOGGER.info(
@@ -2684,17 +2752,16 @@ class GapEntryStrategyEngine:
                     if idx_key == NIFTY_KEY:
                         self.state = "ORDER_SENT"
 
-                    target_key = idx_st.get("path1_target_ce" if chosen_side == "CE" else "path1_target_pe")
-                    winner = self.hot_cache.get(target_key) if target_key else None
-                    if not winner or (float(winner.get("ask_price") or 0.0) <= 0.0 and float(winner.get("ltp") or 0.0) <= 0.0):
-                        winner = entry
-
-                    trigger_time_str = now_dt.strftime("%H:%M:%S.%f")[:-3]
+                    # Direct Entry on the exact contract that produced the live 09:15:00+ positive tick (zero blind cross-contract fill)
+                    winner = entry
+                    trigger_ms = raw_exch_ms if (self.re_eval_min_interval_sec > 0 and raw_exch_ms >= today_open_ms) else ts_ms
+                    trigger_dt = datetime.fromtimestamp(trigger_ms / 1000.0, IST) if (self.re_eval_min_interval_sec > 0 and raw_exch_ms >= today_open_ms) else now_dt
+                    trigger_time_str = trigger_dt.strftime("%H:%M:%S.%f")[:-3]
                     trade = self._execute_positive_tick_entry(
                         winner=winner,
                         side=chosen_side,
                         trigger_time_str=trigger_time_str,
-                        trigger_ms=ts_ms,
+                        trigger_ms=trigger_ms,
                         underlying_key=idx_key,
                         t_recv_perf=t_recv_perf,
                     )
@@ -2779,7 +2846,14 @@ class GapEntryStrategyEngine:
 
             ask = float(winner.get("ask_price") or 0.0)
             ltp = float(winner.get("ltp") or 0.0)
-            ref_price = ask if ask > 0 else (ltp if ltp > 0 else 0.0)
+            # Stale-Ask Guard: on opening millisecond packets Upstox depth can lag behind live ltp
+            # (e.g., ask=174.0 while live open trade ltp=240.30). Reject stale ask < 90% of ltp.
+            if ask > 0 and (ltp <= 0 or ask >= ltp * 0.90):
+                ref_price = ask
+            elif ltp > 0:
+                ref_price = ltp
+            else:
+                ref_price = ask if ask > 0 else 0.0
             if ref_price <= 0.0:
                 LOGGER.warning("ORDER REJECTED: No live quotes (ask=%.2f, ltp=%.2f) for %s (%s)", ask, ltp, winner.get("trading_symbol"), winner.get("instrument_key"))
                 return None

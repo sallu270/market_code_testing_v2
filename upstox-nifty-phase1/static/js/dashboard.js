@@ -1249,7 +1249,7 @@
     if (!tbodyMomentumJournal) return;
     try {
       const selectedDate = selectMomentumDate ? selectMomentumDate.value : 'today';
-      let url = `/api/strategy/momentum-logs?limit=100000&date=${encodeURIComponent(selectedDate)}`;
+      let url = `/api/strategy/momentum-logs?limit=500&date=${encodeURIComponent(selectedDate)}`;
       if (activeMomentumJournalIndex && activeMomentumJournalIndex !== 'ALL') {
         url += `&index=${encodeURIComponent(activeMomentumJournalIndex)}`;
       }

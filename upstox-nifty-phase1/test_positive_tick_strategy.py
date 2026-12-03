@@ -314,6 +314,85 @@ class TestFirstPositiveTickStrategy(unittest.TestCase):
         self.assertIsNone(res_sx)
         self.assertEqual(sx_st["state"], "ARMED")
 
+    def test_lock_contracts_runs_strictly_once_per_day(self):
+        """09:14:55 pre-market lock must fire once per day without 50ms re-lock overwrites."""
+        idx_st = self.engine.index_underlyings[NIFTY_KEY]
+        k = "NSE_FO|NIFTY26DEC25700CE"
+        idx_st.pop("premarket_locked_date", None)
+        idx_st["snapshot_taken"] = False
+        idx_st["planned_keys"] = [k]
+        idx_st["ce_basket_keys"] = [k]
+        idx_st["pe_basket_keys"] = []
+        self.engine.alerts.clear()
+        self.engine.hot_cache[k] = {
+            "instrument_key": k, "trading_symbol": "NIFTY 25700 CE",
+            "strike": 25700.0, "side": "CE", "ltp": 175.0,
+        }
+        self.engine.lock_contracts(underlying_key=NIFTY_KEY)
+        self.engine.hot_cache[k]["ltp"] = 210.0  # Simulate post-lock change
+        self.engine.lock_contracts(underlying_key=NIFTY_KEY)
+        self.engine.lock_contracts(underlying_key=NIFTY_KEY)
+
+        self.assertEqual(self.engine.hot_cache[k]["ref_ltp"], 175.0)
+        lock_alerts = [a for a in self.engine.get_alerts() if a["type"] == "PRE_MARKET_LOCKED"]
+        self.assertEqual(len(lock_alerts), 1)
+
+    def test_exchange_clock_gate_stale_ask_and_direct_contract(self):
+        """Blocks yesterday 15:39 ticks, aligns PC clock lag, enters direct contract, rejects stale closing ask."""
+        from datetime import datetime
+        from unittest.mock import patch
+        from config import IST
+
+        self.engine.re_eval_min_interval_sec = 5.0
+        idx_st = self.engine.index_underlyings[NIFTY_KEY]
+        k_tick = "NSE_FO|42750"
+        k_other = "NSE_FO|42751"
+        idx_st["state"] = "LOCKED"
+        idx_st["locked_keys"] = [k_tick, k_other]
+        idx_st["path1_key_set"] = {k_tick, k_other}
+        idx_st["path1_target_ce"] = k_other
+        self.engine.hot_cache[k_tick] = {
+            "instrument_key": k_tick, "trading_symbol": "NIFTY 25700 CE 08 DEC 26",
+            "strike": 25700.0, "side": "CE", "ref_ltp": 174.85, "ref_source": "live_ltp",
+            "ltp": 174.85, "bid_price": 173.4, "ask_price": 174.0,
+        }
+        self.engine.hot_cache[k_other] = {
+            "instrument_key": k_other, "trading_symbol": "NIFTY 25750 CE 08 DEC 26",
+            "strike": 25750.0, "side": "CE", "ref_ltp": 135.0, "ref_source": "live_ltp",
+            "ltp": 135.0, "bid_price": 134.0, "ask_price": 136.0,
+        }
+
+        pc_now = datetime(2026, 12, 3, 9, 14, 58, 949000, tzinfo=IST)
+        recv_ms = int(pc_now.timestamp() * 1000)
+        yest_exch_ms = int(datetime(2026, 12, 2, 15, 39, 57, tzinfo=IST).timestamp() * 1000)
+        open_exch_ms = int(datetime(2026, 12, 3, 9, 15, 0, 111000, tzinfo=IST).timestamp() * 1000)
+
+        with patch("strategy_engine.datetime") as dt_mod:
+            dt_mod.now.return_value = pc_now
+            dt_mod.fromtimestamp.side_effect = datetime.fromtimestamp
+            dt_mod.side_effect = lambda *a, **kw: datetime(*a, **kw)
+
+            # 1. Yesterday 15:39:57 stale packet must NOT trigger even if ltp > ref_ltp & PC clock ~09:14:59
+            res_stale = self.engine.on_tick({
+                "instrument_key": k_tick, "ltp": 200.0,
+                "exchange_timestamp_ms": yest_exch_ms, "received_timestamp_ms": recv_ms,
+            })
+            self.assertIsNone(res_stale)
+            self.assertEqual(self.engine.exchange_clock_offset_ms, 0.0)
+
+            # 2. First real 09:15:00.111 exchange tick while PC lags at 09:14:58.949 with stale closing ask=174.0
+            trade = self.engine.on_tick({
+                "instrument_key": k_tick, "ltp": 240.30,
+                "bid_price": 173.4, "ask_price": 174.0,
+                "exchange_timestamp_ms": open_exch_ms, "received_timestamp_ms": recv_ms,
+            })
+            self.assertIsNotNone(trade)
+            self.assertGreater(self.engine.exchange_clock_offset_ms, 1000.0)
+            self.assertEqual(trade["instrument_key"], k_tick)       # Direct triggering contract, NOT k_other
+            self.assertEqual(trade["entry_price"], 240.30)          # Stale-Ask Guard rejected 174.0 -> filled at 240.30
+            self.assertEqual(trade["entry_time_ist"], "09:15:00.111")
+            self.assertEqual(trade["entry_timestamp_ms"], open_exch_ms)
+
 
 if __name__ == "__main__":
     unittest.main()

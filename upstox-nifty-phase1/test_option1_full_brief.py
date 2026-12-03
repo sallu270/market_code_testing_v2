@@ -376,10 +376,36 @@ class TestOption1FullBrief(unittest.TestCase):
             self.assertEqual(resp_mom_csv.status_code, 200)
             self.assertIn("Score (CE%-PE%)", resp_mom_csv.get_data(as_text=True))
 
-            # Verify Strategy 2 auto EOD momentum CSV export helper
+            # Verify UI momentum endpoint caps at 500 and filters out stock rows while DB archives all
+            for m_idx in range(520):
+                self.db.enqueue_momentum_log({
+                    "log_date": "2026-11-27", "timestamp_ist": "10:00:02", "timestamp_ms": 1700000002000 + m_idx,
+                    "underlying_key": NIFTY_KEY, "index_name": "NIFTY 50",
+                    "prev_ce_pct": 1.0, "ce_pct": 3.0, "delta_ce": 2.0,
+                    "prev_pe_pct": -1.0, "pe_pct": -2.0, "delta_pe": -1.0,
+                    "raw_signal": "CE Buy", "hold_sec": 10, "confirmed": False, "score": 5.0,
+                })
+            self.db.enqueue_momentum_log({
+                "log_date": "2026-11-27", "timestamp_ist": "10:00:03", "timestamp_ms": 1700000999999,
+                "underlying_key": "RELIANCE", "index_name": "RELIANCE",
+                "prev_ce_pct": 0.0, "ce_pct": 4.0, "delta_ce": 4.0,
+                "prev_pe_pct": 0.0, "pe_pct": -3.0, "delta_pe": -3.0,
+                "raw_signal": "CE Buy", "hold_sec": 10, "confirmed": False, "score": 7.0,
+            })
+            self.db._drain_async_queues()
+            resp_ui_mom = client.get("/api/strategy/momentum-logs?date=2026-11-27&limit=100000")
+            self.assertEqual(resp_ui_mom.status_code, 200)
+            ui_logs = resp_ui_mom.get_json().get("logs", [])
+            self.assertEqual(len(ui_logs), 500)
+            self.assertTrue(all(r.get("underlying_key") != "RELIANCE" for r in ui_logs))
+
+            # Verify Strategy 2 auto EOD momentum CSV export helper exports ALL (>500) archived index rows
             csv_path = self.engine.export_indices_momentum_csv(trade_date="2026-11-27")
             self.assertIsNotNone(csv_path)
             self.assertTrue(Path(csv_path).exists())
+            csv_lines = Path(csv_path).read_text(encoding="utf-8").strip().splitlines()
+            self.assertGreater(len(csv_lines), 505)  # Header + all 521 archived index rows
+            self.assertNotIn("RELIANCE", "\n".join(csv_lines))
             try:
                 Path(csv_path).unlink()
             except Exception:
@@ -402,6 +428,14 @@ class TestOption1FullBrief(unittest.TestCase):
                     self.engine.hot_cache[k]["ltp"] = 0.0
                     self.engine.hot_cache[k]["ask_price"] = 0.0
             self.assertIsNone(self.engine._select_itm_strike(NIFTY_KEY, "CE", spot=24000.0))
+
+            # Verify Strategy 2 starts at 09:15:05 (keeping Path 1 up to 09:18:00) and rejects yesterday cached LTP
+            self.assertEqual(self.engine.entry_start_time, "09:15:05")
+            self.assertEqual(self.engine.path1_end_time, "09:18:00")
+            open_ms = int(datetime(2026, 12, 3, 9, 15, 0, tzinfo=IST).timestamp() * 1000)
+            yest_ms = int(datetime(2026, 12, 2, 15, 39, 57, tzinfo=IST).timestamp() * 1000)
+            self.assertEqual(self.engine._effective_option_price({"ltp": 120.0, "last_trade_ms": yest_ms}, is_stock=True, today_open_ms=open_ms, check_fresh_open=True), (0.0, False))
+            self.assertEqual(self.engine._effective_option_price({"ltp": 125.0, "last_trade_ms": open_ms + 500}, is_stock=True, today_open_ms=open_ms, check_fresh_open=True), (125.0, True))
         finally:
             app_main.database = orig_db
             app_main.strategy_engine = orig_eng

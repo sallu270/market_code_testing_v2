@@ -222,7 +222,7 @@ def strategy_schedule_worker() -> None:
     last_broadcast_ms = 0
     while not shutdown_event.is_set():
         try:
-            now_dt = datetime.now(IST)
+            now_dt = strategy_engine.exchange_now_dt() if hasattr(strategy_engine, "exchange_now_dt") else datetime.now(IST)
             now_time = now_dt.strftime("%H:%M:%S")
 
             if strategy_engine.enabled:
@@ -241,8 +241,8 @@ def strategy_schedule_worker() -> None:
                     if hasattr(strategy_engine, "lock_all_stocks"):
                         strategy_engine.lock_all_stocks()
 
-                # Snapshot at 09:15:00: Arm Strategy 1 FIRST (zero delay), then capture Strategy 2 baselines
-                elif "09:15:00" <= now_time < "09:18:00":
+                # Snapshot at 09:15:00–09:15:05: Arm Strategy 1 FIRST (zero contention), then capture Strategy 2 baselines
+                elif "09:15:00" <= now_time < "09:15:05":
                     if hasattr(strategy_engine, "arm_all_indices"):
                         strategy_engine.arm_all_indices()
                     elif strategy_engine.state in ("LOCKED", "DATA_COLLECTION", "PLANNING", "SETUP"):
@@ -254,8 +254,8 @@ def strategy_schedule_worker() -> None:
                     if hasattr(strategy_engine, "snapshot_all_stocks"):
                         strategy_engine.snapshot_all_stocks()
 
-                # From 09:18:00: Evaluation window active
-                elif now_time >= "09:18:00":
+                # From 09:15:05: Strategy 2 evaluation window active across all 53 underlyings (1s cadence)
+                elif now_time >= getattr(strategy_engine, "entry_start_time", "09:15:05"):
                     if hasattr(strategy_engine, "snapshot_all_indices"):
                         strategy_engine.snapshot_all_indices()
                     elif not getattr(strategy_engine, "snapshot_taken", False):
@@ -345,8 +345,8 @@ def strategy_schedule_worker() -> None:
         except Exception:
             if not shutdown_event.is_set():
                 LOGGER.exception("Error in strategy schedule worker loop")
-        # High-precision 50ms tick polling around 09:14:50 - 09:15:10 for instant Strategy 1 arming
-        now_hms = datetime.now(IST).strftime("%H:%M:%S")
+        # High-precision 50ms tick polling around 09:14:50 - 09:15:10 (exchange clock aligned) for instant Strategy 1 arming
+        now_hms = (strategy_engine.exchange_now_dt() if hasattr(strategy_engine, "exchange_now_dt") else datetime.now(IST)).strftime("%H:%M:%S")
         if shutdown_event.wait(0.05 if "09:14:50" <= now_hms <= "09:15:10" else 0.5):
             break
 
@@ -1105,7 +1105,8 @@ def api_strategy_baseline_proof_csv() -> Response:
 
 @app.get("/api/strategy/momentum-logs")
 def api_strategy_momentum_logs() -> Response:
-    limit = request.args.get("limit", default=100000, type=int)
+    raw_limit = request.args.get("limit", default=500, type=int)
+    limit = max(1, min(int(raw_limit or 500), 500))  # Cap UI payload strictly to 500 rows to prevent DOM hang
     date_param = request.args.get("date", default=None, type=str)
     index_param = request.args.get("index", default=None, type=str)
 
@@ -1116,7 +1117,12 @@ def api_strategy_momentum_logs() -> Response:
     else:
         target_date = date_param.strip()
 
-    logs = database.get_momentum_logs(date=target_date, underlying_key=index_param, limit=limit)
+    fetch_limit = min(limit * 4, 2000) if (not index_param or index_param.upper() == "ALL") else limit
+    logs = database.get_momentum_logs(date=target_date, underlying_key=index_param, limit=fetch_limit)
+    if not index_param or index_param.upper() == "ALL":
+        idx_keys = set(getattr(strategy_engine, "index_underlyings", {}).keys())
+        if idx_keys:
+            logs = [r for r in logs if r.get("underlying_key") in idx_keys][:limit]
     if not logs and (target_date == datetime.now(IST).strftime("%Y-%m-%d") or not target_date):
         mem_logs = getattr(strategy_engine, "momentum_history", [])
         today_s = datetime.now(IST).strftime("%Y-%m-%d")
@@ -1176,7 +1182,11 @@ def api_strategy_momentum_export_csv() -> Response:
     else:
         target_date = date_param.strip()
 
-    logs = database.get_momentum_logs(date=target_date, underlying_key=index_param, limit=100000)
+    logs = database.get_momentum_logs(date=target_date, underlying_key=index_param, limit=200000)
+    if not index_param or index_param.upper() == "ALL":
+        idx_keys = set(getattr(strategy_engine, "index_underlyings", {}).keys())
+        if idx_keys:
+            logs = [r for r in logs if r.get("underlying_key") in idx_keys]
     if not logs and (target_date == datetime.now(IST).strftime("%Y-%m-%d") or not target_date):
         mem_logs = getattr(strategy_engine, "momentum_history", [])
         today_s = datetime.now(IST).strftime("%Y-%m-%d")
