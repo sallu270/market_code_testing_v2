@@ -115,26 +115,26 @@ class TestOption1FullBrief(unittest.TestCase):
         self.assertEqual(self.engine.index_lot_sizes[BANKNIFTY_KEY], 30)
         self.assertEqual(self.engine.index_lot_sizes[SENSEX_KEY], 20)
 
-    def test_02_atm_plus_minus_5_basket_and_unified_0915_baseline(self):
+    def test_02_atm_plus_10_itm_basket_and_unified_0915_baseline(self):
         self.engine.load_contracts_if_needed(NIFTY_KEY)
         idx_st = self.engine.index_underlyings[NIFTY_KEY]
         self.engine.plan_8_itm_contracts(24010.0, underlying_key=NIFTY_KEY)
 
-        self.assertEqual(len(idx_st["ce_basket_keys"]), 21)
-        self.assertEqual(len(idx_st["pe_basket_keys"]), 21)
-        self.assertEqual(len(idx_st["planned_keys"]), 42)
+        self.assertEqual(len(idx_st["ce_basket_keys"]), 11)
+        self.assertEqual(len(idx_st["pe_basket_keys"]), 11)
+        self.assertEqual(len(idx_st["planned_keys"]), 22)
 
         for i, k in enumerate(idx_st["ce_basket_keys"]):
             self.engine.hot_cache[k] = {
                 "ltp": 100.0 + i * 25.0, "prev_close": 999.0, "oi": 1000,
                 "bid_price": 99.0 + i * 25.0, "ask_price": 101.0 + i * 25.0,
-                "spread_pct": 1.0, "strike": 23750.0 + i * 50, "side": "CE",
+                "spread_pct": 1.0, "strike": 23500.0 + i * 50, "side": "CE",
             }
         for i, k in enumerate(idx_st["pe_basket_keys"]):
             self.engine.hot_cache[k] = {
                 "ltp": 80.0 + i * 20.0, "prev_close": 888.0, "oi": 1000,
                 "bid_price": 79.0 + i * 20.0, "ask_price": 81.0 + i * 20.0,
-                "spread_pct": 1.0, "strike": 23750.0 + i * 50, "side": "PE",
+                "spread_pct": 1.0, "strike": 24000.0 + i * 50, "side": "PE",
             }
 
         self.engine.lock_contracts(underlying_key=NIFTY_KEY)
@@ -183,7 +183,7 @@ class TestOption1FullBrief(unittest.TestCase):
         self.assertIsNone(res)
         self.assertIsNone(idx_st.get("path1_position"))
 
-    def test_04_stock_mid_price_filter_ranking_and_entry(self):
+    def test_04_stock_live_ltp_ranking_and_entry(self):
         rel_key = "RELIANCE"
         hdfc_key = "HDFCBANK"
         self.engine.plan_stock_contracts(rel_key, 1300.0)
@@ -191,24 +191,17 @@ class TestOption1FullBrief(unittest.TestCase):
 
         rel_st = self.engine.stock_underlyings[rel_key]
         hdfc_st = self.engine.stock_underlyings[hdfc_key]
-        self.assertEqual(len(rel_st["ce_basket_keys"]), 11)
-        self.assertEqual(len(rel_st["pe_basket_keys"]), 11)
+        self.assertEqual(len(rel_st["ce_basket_keys"]), 6)
+        self.assertEqual(len(rel_st["pe_basket_keys"]), 6)
 
         for k in rel_st["ce_basket_keys"]:
             stk = float(self.engine.contracts_by_key.get(k, {}).get("strike_price") or 1300.0)
-            if stk == 1400.0:
-                self.engine.hot_cache[k] = {"instrument_key": k, "ltp": 100.0, "bid_price": 80.0, "ask_price": 120.0, "strike": stk, "side": "CE", "trading_symbol": f"REL{int(stk)}CE"}
-                rel_st["baseline_prices"][k] = 100.0
-            elif stk == 1380.0:
-                self.engine.hot_cache[k] = {"instrument_key": k, "ltp": 3.0, "bid_price": 2.9, "ask_price": 3.1, "strike": stk, "side": "CE", "trading_symbol": f"REL{int(stk)}CE"}
-                rel_st["baseline_prices"][k] = 3.0
-            else:
-                rel_st["baseline_prices"][k] = 100.0
-                self.engine.hot_cache[k] = {"instrument_key": k, "ltp": 101.0, "bid_price": 105.0, "ask_price": 107.0, "strike": stk, "side": "CE", "trading_symbol": f"REL{int(stk)}CE"}
+            rel_st["baseline_prices"][k] = 100.0
+            self.engine.hot_cache[k] = {"instrument_key": k, "ltp": 110.0, "bid_price": 109.0, "ask_price": 111.0, "strike": stk, "side": "CE", "trading_symbol": f"REL{int(stk)}CE"}
         for k in rel_st["pe_basket_keys"]:
             stk = float(self.engine.contracts_by_key.get(k, {}).get("strike_price") or 1300.0)
             rel_st["baseline_prices"][k] = 100.0
-            self.engine.hot_cache[k] = {"instrument_key": k, "ltp": 98.0, "bid_price": 94.0, "ask_price": 96.0, "strike": stk, "side": "PE", "trading_symbol": f"REL{int(stk)}PE"}
+            self.engine.hot_cache[k] = {"instrument_key": k, "ltp": 94.0, "bid_price": 93.5, "ask_price": 94.5, "strike": stk, "side": "PE", "trading_symbol": f"REL{int(stk)}PE"}
 
         for k in hdfc_st["ce_basket_keys"]:
             stk = float(self.engine.contracts_by_key.get(k, {}).get("strike_price") or 1700.0)
@@ -245,10 +238,10 @@ class TestOption1FullBrief(unittest.TestCase):
         self.assertEqual(ranks[-1]["symbol"], "HDFCBANK")
         self.assertEqual(ranks[-1]["raw_signal"], "PE Buy")
 
-        rel_st["candidate_start_time"] = (rel_st.get("candidate_start_time") or 0.0) - 305.0
-        hdfc_st["candidate_start_time"] = (hdfc_st.get("candidate_start_time") or 0.0) - 305.0
+        rel_st["candidate_start_time"] = (rel_st.get("candidate_start_time") or 0.0) - 15.0
+        hdfc_st["candidate_start_time"] = (hdfc_st.get("candidate_start_time") or 0.0) - 15.0
 
-        t1 = datetime(2026, 11, 27, 10, 5, 5, tzinfo=IST)
+        t1 = datetime(2026, 11, 27, 10, 0, 15, tzinfo=IST)
         with patch("strategy_engine.datetime") as dt_mod:
             dt_mod.now.return_value = t1
             dt_mod.side_effect = lambda *a, **kw: datetime(*a, **kw)
@@ -258,6 +251,7 @@ class TestOption1FullBrief(unittest.TestCase):
         self.assertEqual(self.engine._top_bullish[0]["symbol"], "RELIANCE")
         self.assertIsNotNone(rel_st.get("path2_position"))
         self.assertEqual(rel_st["path2_position"]["strike"], 1260.0)
+        self.assertEqual(rel_st["path2_position"]["entry_price"], 111.0)  # direct ask price, no mid-price
 
     def test_05_configurable_itm_depth_and_premium_band(self):
         self.engine.load_contracts_if_needed(NIFTY_KEY)
@@ -381,6 +375,67 @@ class TestOption1FullBrief(unittest.TestCase):
             resp_mom_csv = client.get("/api/strategy/momentum/export.csv")
             self.assertEqual(resp_mom_csv.status_code, 200)
             self.assertIn("Score (CE%-PE%)", resp_mom_csv.get_data(as_text=True))
+
+            # Verify UI momentum endpoint caps at 500 and filters out stock rows while DB archives all
+            for m_idx in range(520):
+                self.db.enqueue_momentum_log({
+                    "log_date": "2026-11-27", "timestamp_ist": "10:00:02", "timestamp_ms": 1700000002000 + m_idx,
+                    "underlying_key": NIFTY_KEY, "index_name": "NIFTY 50",
+                    "prev_ce_pct": 1.0, "ce_pct": 3.0, "delta_ce": 2.0,
+                    "prev_pe_pct": -1.0, "pe_pct": -2.0, "delta_pe": -1.0,
+                    "raw_signal": "CE Buy", "hold_sec": 10, "confirmed": False, "score": 5.0,
+                })
+            self.db.enqueue_momentum_log({
+                "log_date": "2026-11-27", "timestamp_ist": "10:00:03", "timestamp_ms": 1700000999999,
+                "underlying_key": "RELIANCE", "index_name": "RELIANCE",
+                "prev_ce_pct": 0.0, "ce_pct": 4.0, "delta_ce": 4.0,
+                "prev_pe_pct": 0.0, "pe_pct": -3.0, "delta_pe": -3.0,
+                "raw_signal": "CE Buy", "hold_sec": 10, "confirmed": False, "score": 7.0,
+            })
+            self.db._drain_async_queues()
+            resp_ui_mom = client.get("/api/strategy/momentum-logs?date=2026-11-27&limit=100000")
+            self.assertEqual(resp_ui_mom.status_code, 200)
+            ui_logs = resp_ui_mom.get_json().get("logs", [])
+            self.assertEqual(len(ui_logs), 500)
+            self.assertTrue(all(r.get("underlying_key") != "RELIANCE" for r in ui_logs))
+
+            # Verify Strategy 2 auto EOD momentum CSV export helper exports ALL (>500) archived index rows
+            csv_path = self.engine.export_indices_momentum_csv(trade_date="2026-11-27")
+            self.assertIsNotNone(csv_path)
+            self.assertTrue(Path(csv_path).exists())
+            csv_lines = Path(csv_path).read_text(encoding="utf-8").strip().splitlines()
+            self.assertGreater(len(csv_lines), 505)  # Header + all 521 archived index rows
+            self.assertNotIn("RELIANCE", "\n".join(csv_lines))
+            try:
+                Path(csv_path).unlink()
+            except Exception:
+                pass
+
+            # Verify Strategy 2 unlimited re-entry after SL hit & ZERO OTM fallback
+            self.assertEqual(self.engine.whipsaw_sec, 10.0)
+            idx_st = self.engine.index_underlyings[NIFTY_KEY]
+            self.engine.plan_8_itm_contracts(24000.0, underlying_key=NIFTY_KEY)
+            for k in idx_st["ce_basket_keys"]:
+                stk = float(self.engine.contracts_by_key.get(k, {}).get("strike_price") or 24000.0)
+                self.engine.hot_cache[k] = {"ltp": 350.0, "bid_price": 349.0, "ask_price": 351.0, "strike": stk, "side": "CE", "trading_symbol": f"NIFTY{int(stk)}CE"}
+            # Ensure zero OTM strikes are ever chosen even if only OTM strikes have live quotes
+            self.engine.hot_cache["NSE_FO|TEST_OTM_CE"] = {
+                "ltp": 350.0, "bid_price": 349.0, "ask_price": 351.0,
+                "strike": 24100.0, "side": "CE", "underlying_key": NIFTY_KEY, "trading_symbol": "NIFTY24100CE",
+            }
+            for k in idx_st["ce_basket_keys"]:
+                if float(self.engine.hot_cache[k].get("strike") or 0.0) < 24000.0:
+                    self.engine.hot_cache[k]["ltp"] = 0.0
+                    self.engine.hot_cache[k]["ask_price"] = 0.0
+            self.assertIsNone(self.engine._select_itm_strike(NIFTY_KEY, "CE", spot=24000.0))
+
+            # Verify Strategy 2 starts at 09:15:05 (keeping Path 1 up to 09:18:00) and rejects yesterday cached LTP
+            self.assertEqual(self.engine.entry_start_time, "09:15:05")
+            self.assertEqual(self.engine.path1_end_time, "09:18:00")
+            open_ms = int(datetime(2026, 12, 3, 9, 15, 0, tzinfo=IST).timestamp() * 1000)
+            yest_ms = int(datetime(2026, 12, 2, 15, 39, 57, tzinfo=IST).timestamp() * 1000)
+            self.assertEqual(self.engine._effective_option_price({"ltp": 120.0, "last_trade_ms": yest_ms}, is_stock=True, today_open_ms=open_ms, check_fresh_open=True), (0.0, False))
+            self.assertEqual(self.engine._effective_option_price({"ltp": 125.0, "last_trade_ms": open_ms + 500}, is_stock=True, today_open_ms=open_ms, check_fresh_open=True), (125.0, True))
         finally:
             app_main.database = orig_db
             app_main.strategy_engine = orig_eng

@@ -13,16 +13,32 @@ class MarketDatabase:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._connection = sqlite3.connect(
-            str(path),
-            check_same_thread=False,
-            timeout=30,
-        )
+        
+        print(f"[DATABASE] Connecting to {path.name}...")
+        try:
+            self._connection = sqlite3.connect(
+                str(path),
+                check_same_thread=False,
+                timeout=5,
+            )
+            # Fast ping check to verify lock availability
+            self._connection.execute("SELECT 1;").fetchone()
+            print(f"[DATABASE] Connected successfully to {path.name}.")
+        except (sqlite3.OperationalError, sqlite3.DatabaseError) as exc:
+            print("\n" + "=" * 68)
+            print(f"[DATABASE ERROR] Could not connect to '{path.name}': {exc}")
+            print(f"Reason: Database is locked by another running process or taking too long.")
+            print("Fix: Close any existing running bot process, or rename DATABASE_NAME in .env")
+            print("=" * 68 + "\n")
+            raise SystemExit(1)
+
         self._connection.row_factory = sqlite3.Row
         self._tick_count: int = 0
         self._last_commit_time: float = time.time()
         self._tick_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=25000)
         self._momentum_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=10000)
+        self._candle_pending: dict[tuple[str, int], dict[str, Any]] = {}
+        self._candle_queue_lock = threading.Lock()
         self._stop_writer = threading.Event()
         self._configure()
         self._create_schema()
@@ -35,10 +51,16 @@ class MarketDatabase:
 
     def _configure(self) -> None:
         with self._lock:
-            self._connection.execute("PRAGMA journal_mode=WAL;")
-            self._connection.execute("PRAGMA synchronous=NORMAL;")
-            self._connection.execute("PRAGMA foreign_keys=ON;")
-            self._connection.commit()
+            if not self._connection:
+                return
+            try:
+                self._connection.execute("PRAGMA journal_mode=WAL;")
+                self._connection.execute("PRAGMA synchronous=NORMAL;")
+                self._connection.execute("PRAGMA foreign_keys=ON;")
+                self._connection.commit()
+            except sqlite3.OperationalError as exc:
+                print(f"[DATABASE ERROR] Failed configuring database: {exc}")
+                raise SystemExit(1)
 
     def _create_schema(self) -> None:
         with self._lock:
@@ -69,9 +91,6 @@ class MarketDatabase:
 
                 CREATE INDEX IF NOT EXISTS idx_ticks_instrument_time
                     ON ticks(instrument_key, exchange_timestamp_ms DESC);
-
-                CREATE INDEX IF NOT EXISTS idx_ticks_exchange_time
-                    ON ticks(exchange_timestamp_ms DESC);
 
                 CREATE TABLE IF NOT EXISTS candles_1m (
                     instrument_key TEXT NOT NULL,
@@ -275,6 +294,59 @@ class MarketDatabase:
                 "Could not add column %s.%s: %s", table, column, exc
             )
 
+    _UPSERT_CANDLE_SQL = """
+        INSERT INTO candles_1m (
+            instrument_key,
+            candle_start_ms,
+            open,
+            high,
+            low,
+            close,
+            volume,
+            open_interest,
+            tick_count,
+            is_closed,
+            updated_at_ms
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(instrument_key, candle_start_ms)
+        DO UPDATE SET
+            open = CASE 
+                WHEN candles_1m.tick_count > 1 AND excluded.tick_count <= 2 THEN candles_1m.open 
+                ELSE excluded.open 
+            END,
+            high = MAX(candles_1m.high, excluded.high),
+            low = MIN(candles_1m.low, excluded.low),
+            close = CASE 
+                WHEN candles_1m.is_closed = 1 AND excluded.is_closed = 0 THEN candles_1m.close 
+                ELSE excluded.close 
+            END,
+            volume = MAX(candles_1m.volume, excluded.volume),
+            open_interest = COALESCE(excluded.open_interest, candles_1m.open_interest),
+            tick_count = CASE 
+                WHEN excluded.tick_count > candles_1m.tick_count THEN excluded.tick_count 
+                ELSE candles_1m.tick_count + excluded.tick_count 
+            END,
+            is_closed = MAX(candles_1m.is_closed, excluded.is_closed),
+            updated_at_ms = excluded.updated_at_ms
+    """
+
+    @staticmethod
+    def _candle_row_tuple(candle: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            candle["instrument_key"],
+            candle["candle_start_ms"],
+            candle["open"],
+            candle["high"],
+            candle["low"],
+            candle["close"],
+            candle.get("volume", 0),
+            candle.get("open_interest"),
+            candle.get("tick_count", 0),
+            1 if candle.get("is_closed") else 0,
+            candle["updated_at_ms"],
+        )
+
     def enqueue_tick(self, tick: dict[str, Any]) -> None:
         """Non-blocking tick enqueue for high-throughput WebSocket receiver thread (53 symbols / 1,200+ keys)."""
         try:
@@ -289,8 +361,14 @@ class MarketDatabase:
         except queue.Full:
             pass
 
+    def enqueue_candle(self, candle: dict[str, Any]) -> None:
+        """Non-blocking live 1m candle coalesce/enqueue for batch SQLite persistence."""
+        key = (str(candle["instrument_key"]), int(candle["candle_start_ms"]))
+        with self._candle_queue_lock:
+            self._candle_pending[key] = dict(candle)
+
     def _async_writer_loop(self) -> None:
-        """Flushes queued ticks and momentum logs in fast SQLite transactions every 250ms."""
+        """Flushes queued ticks, candles, and momentum logs in fast SQLite transactions every 250ms."""
         while not self._stop_writer.is_set():
             time.sleep(0.25)
             self._drain_async_queues()
@@ -342,10 +420,17 @@ class MarketDatabase:
             except queue.Empty:
                 break
 
-        if not tick_batch and not mom_batch:
+        with self._candle_queue_lock:
+            pending_candles = self._candle_pending
+            self._candle_pending = {}
+        candle_batch = [self._candle_row_tuple(c) for c in pending_candles.values()]
+
+        if not tick_batch and not mom_batch and not candle_batch:
             return
 
         with self._lock:
+            if not self._connection:
+                return
             try:
                 if tick_batch:
                     self._connection.executemany(
@@ -370,6 +455,8 @@ class MarketDatabase:
                         """,
                         mom_batch,
                     )
+                if candle_batch:
+                    self._connection.executemany(self._UPSERT_CANDLE_SQL, candle_batch)
                 self._connection.commit()
             except Exception:
                 pass
@@ -418,69 +505,34 @@ class MarketDatabase:
                 self._last_commit_time = time.time()
 
     def flush(self) -> None:
-        """Commit any pending tick writes to disk."""
+        """Commit any pending tick, candle, and momentum writes to disk."""
+        self._drain_async_queues()
         with self._lock:
             self._connection.commit()
             self._tick_count = 0
             self._last_commit_time = time.time()
 
     def upsert_candle(self, candle: dict[str, Any]) -> None:
+        key = (str(candle["instrument_key"]), int(candle["candle_start_ms"]))
+        with self._candle_queue_lock:
+            self._candle_pending.pop(key, None)
         with self._lock:
+            if not self._connection:
+                return
             self._connection.execute(
-                """
-                INSERT INTO candles_1m (
-                    instrument_key,
-                    candle_start_ms,
-                    open,
-                    high,
-                    low,
-                    close,
-                    volume,
-                    open_interest,
-                    tick_count,
-                    is_closed,
-                    updated_at_ms
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(instrument_key, candle_start_ms)
-                DO UPDATE SET
-                    open = CASE 
-                        WHEN candles_1m.tick_count > 1 AND excluded.tick_count <= 2 THEN candles_1m.open 
-                        ELSE excluded.open 
-                    END,
-                    high = MAX(candles_1m.high, excluded.high),
-                    low = MIN(candles_1m.low, excluded.low),
-                    close = CASE 
-                        WHEN candles_1m.is_closed = 1 AND excluded.is_closed = 0 THEN candles_1m.close 
-                        ELSE excluded.close 
-                    END,
-                    volume = MAX(candles_1m.volume, excluded.volume),
-                    open_interest = COALESCE(excluded.open_interest, candles_1m.open_interest),
-                    tick_count = CASE 
-                        WHEN excluded.tick_count > candles_1m.tick_count THEN excluded.tick_count 
-                        ELSE candles_1m.tick_count + excluded.tick_count 
-                    END,
-                    is_closed = MAX(candles_1m.is_closed, excluded.is_closed),
-                    updated_at_ms = excluded.updated_at_ms
-                """,
-                (
-                    candle["instrument_key"],
-                    candle["candle_start_ms"],
-                    candle["open"],
-                    candle["high"],
-                    candle["low"],
-                    candle["close"],
-                    candle.get("volume", 0),
-                    candle.get("open_interest"),
-                    candle.get("tick_count", 0),
-                    1 if candle.get("is_closed") else 0,
-                    candle["updated_at_ms"],
-                ),
+                self._UPSERT_CANDLE_SQL,
+                self._candle_row_tuple(candle),
             )
             self._connection.commit()
 
     def get_candle(self, instrument_key: str, candle_start_ms: int) -> dict[str, Any] | None:
+        with self._candle_queue_lock:
+            pending = self._candle_pending.get((str(instrument_key), int(candle_start_ms)))
+            if pending is not None:
+                return dict(pending)
         with self._lock:
+            if not self._connection:
+                return None
             row = self._connection.execute(
                 """
                 SELECT *
@@ -498,6 +550,8 @@ class MarketDatabase:
         updated_at_ms: int,
     ) -> None:
         with self._lock:
+            if not self._connection:
+                return
             self._connection.execute(
                 """
                 UPDATE candles_1m
@@ -679,6 +733,8 @@ class MarketDatabase:
 
     def update_strategy_trade(self, trade: dict[str, Any]) -> None:
         with self._lock:
+            if not self._connection:
+                return
             self._connection.execute(
                 """
                 UPDATE strategy_trades
@@ -727,6 +783,8 @@ class MarketDatabase:
 
     def get_strategy_trades(self, limit: int = 100, trade_date: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
+            if not self._connection:
+                return []
             if trade_date and trade_date.lower() != "all":
                 rows = self._connection.execute(
                     """
@@ -761,6 +819,8 @@ class MarketDatabase:
 
     def insert_strategy_signal(self, sig: dict[str, Any]) -> None:
         with self._lock:
+            if not self._connection:
+                return
             self._connection.execute(
                 """
                 INSERT INTO strategy_signals (
@@ -810,6 +870,8 @@ class MarketDatabase:
 
     def insert_strategy_alert(self, alert: dict[str, Any]) -> int:
         with self._lock:
+            if not self._connection:
+                return 0
             cur = self._connection.execute(
                 """
                 INSERT INTO strategy_alerts (
@@ -875,6 +937,8 @@ class MarketDatabase:
 
     def insert_momentum_log(self, entry: dict[str, Any]) -> int:
         with self._lock:
+            if not self._connection:
+                return 0
             cur = self._connection.execute(
                 """
                 INSERT INTO momentum_logs (
@@ -913,6 +977,8 @@ class MarketDatabase:
     ) -> list[dict[str, Any]]:
         self._drain_async_queues()
         with self._lock:
+            if not self._connection:
+                return []
             clauses: list[str] = []
             params: list[Any] = []
             if date and date.lower() != "all":
@@ -1080,6 +1146,12 @@ class MarketDatabase:
 
     def close(self) -> None:
         self._stop_writer.set()
+        writer = getattr(self, "_writer_thread", None)
+        if writer and writer.is_alive():
+            try:
+                writer.join(timeout=1.5)
+            except Exception:
+                pass
         self._drain_async_queues()
         with self._lock:
             if self._connection:

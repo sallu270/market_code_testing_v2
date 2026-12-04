@@ -100,18 +100,20 @@ class GapEntryStrategyEngine:
         self.entry_itm_depth: int = 2
         self.min_entry_premium: float = 50.0
         self.max_entry_premium: float = 2500.0
-        self.whipsaw_sec: float = 300.0
-        self.max_stock_spread_pct: float = 5.0
-        self.min_stock_basket_premium: float = 5.0
-        self.allow_double_exposure: bool = False
+        self.whipsaw_sec: float = 10.0
+        self.allow_double_exposure: bool = True
 
         # O(1) fast key -> underlying lookup table (crucial for 1,200+ streaming keys)
         self._key_to_underlying: dict[str, str] = {}
+        self._eq_key_to_symbol: dict[str, str] = {}
         self._stock_rankings: list[dict[str, Any]] = []
         self._top_bullish: list[dict[str, Any]] = []
         self._top_bearish: list[dict[str, Any]] = []
+        self._last_index_eval_ts: float = 0.0
         self._last_stock_rank_ts: float = 0.0
         self._last_rank_emit_ts: float = 0.0
+        self.exchange_clock_offset_ms: float = 0.0
+        self._clock_offset_samples: int = 0
 
         # Daily Upstox Instruments Master (single download, dynamic official exchange lot sizes)
         self.instruments_master = UpstoxInstrumentsMaster(base_dir)
@@ -169,7 +171,8 @@ class GapEntryStrategyEngine:
         self.lock_time: str = "09:14:55"
         self.market_open_time: str = "09:15:00"
         self.snapshot_time: str = "09:15:00"
-        self.entry_start_time: str = "09:18:00"
+        self.entry_start_time: str = "09:15:05"
+        self.path1_end_time: str = "09:18:00"
         self.entry_end_time: str = "14:45:00"
         self.squareoff_time: str = "15:15:00"
 
@@ -259,6 +262,10 @@ class GapEntryStrategyEngine:
                 "state": "SETUP",
                 "planned_keys": [],
                 "locked_keys": [],
+                "path1_keys": [],
+                "path1_key_set": set(),
+                "path1_target_ce": None,
+                "path1_target_pe": None,
                 "atm_plus_minus_keys": [],
                 "snapshot": {},
                 "snapshot_taken": False,
@@ -367,10 +374,11 @@ class GapEntryStrategyEngine:
                         self.lock_contracts(underlying_key=ukey)
                         self.take_snapshot(underlying_key=ukey)
                         idx_st["state"] = "ARMED"
-                        idx_st["path1_done"] = True
-                        if ukey == NIFTY_KEY:
-                            self.path1_done = True
-                        LOGGER.info("Auto-armed index %s on startup at spot %.2f (Path 1 marked completed for mid-day start)", ukey, spot)
+                        if now_time_hms >= self.path1_end_time:
+                            idx_st["path1_done"] = True
+                            if ukey == NIFTY_KEY:
+                                self.path1_done = True
+                        LOGGER.info("Auto-armed index %s on startup at spot %.2f (Path 2 Sum Signal active)", ukey, spot)
                         self.add_alert(
                             "INDEX_ARMED",
                             f"{idx_st['name']}: ARMED at spot ₹{spot:.2f} (Mid-day start - Path 2 Sum Signal active)",
@@ -429,7 +437,7 @@ class GapEntryStrategyEngine:
                         if "max_entry_premium" in data:
                             self.max_entry_premium = max(50.0, float(data["max_entry_premium"]))
                         if "whipsaw_sec" in data:
-                            self.whipsaw_sec = max(10.0, float(data["whipsaw_sec"]))
+                            self.whipsaw_sec = max(1.0, float(data["whipsaw_sec"]))
                         if "allow_double_exposure" in data:
                             self.allow_double_exposure = bool(data["allow_double_exposure"])
                         if NIFTY_KEY in self.index_lots:
@@ -459,8 +467,8 @@ class GapEntryStrategyEngine:
                     "entry_itm_depth": getattr(self, "entry_itm_depth", 2),
                     "min_entry_premium": getattr(self, "min_entry_premium", 50.0),
                     "max_entry_premium": getattr(self, "max_entry_premium", 2500.0),
-                    "whipsaw_sec": getattr(self, "whipsaw_sec", 300.0),
-                    "allow_double_exposure": getattr(self, "allow_double_exposure", False),
+                    "whipsaw_sec": getattr(self, "whipsaw_sec", 10.0),
+                    "allow_double_exposure": getattr(self, "allow_double_exposure", True),
                 }
                 with open(self.lots_file, "w", encoding="utf-8") as f:
                     json.dump(payload, f, indent=2)
@@ -766,6 +774,7 @@ class GapEntryStrategyEngine:
                         "last_evaluation": {"decision": "WAIT", "raw_signal": "Neutral", "score": 0.0},
                     }
                     self._key_to_underlying[eq_key] = sym
+                    self._eq_key_to_symbol[eq_key] = sym
 
     def plan_all_stocks(self) -> None:
         """Plans ATM +- 5 (22 strikes = 11 CE + 11 PE) for all 50 NIFTY stocks using Upstox Daily Master."""
@@ -791,7 +800,7 @@ class GapEntryStrategyEngine:
                     LOGGER.debug("Batch stock subscribe failed: %s", exc)
 
     def plan_stock_contracts(self, sym: str, spot: float, subscribe_now: bool = True) -> list[str]:
-        """Plans ATM +- 5 (11 CE + 11 PE = 22 strikes) for a stock from Upstox Master."""
+        """Plans strictly ATM + 5 ITM (6 CE + 6 PE = 12 strikes, ZERO OTM) for a stock from Upstox Master."""
         st = self.stock_underlyings.get(sym)
         if not st or spot <= 0:
             return []
@@ -830,21 +839,19 @@ class GapEntryStrategyEngine:
             return []
 
         atm_strike = min(all_strikes, key=lambda s: abs(s - spot))
-        atm_idx = all_strikes.index(atm_strike)
-        start_idx = max(0, atm_idx - 5)
-        end_idx = min(len(all_strikes), start_idx + 11)
-        if end_idx - start_idx < 11 and len(all_strikes) >= 11:
-            start_idx = max(0, end_idx - 11)
-        window_strikes = all_strikes[start_idx:end_idx]
+        # Strictly ATM + 5 ITM per side (NO OTM): CE <= ATM, PE >= ATM
+        ce_strikes = sorted([s for s in all_strikes if s <= atm_strike], reverse=True)[:6]
+        pe_strikes = sorted([s for s in all_strikes if s >= atm_strike])[:6]
 
         ce_keys: list[str] = []
         pe_keys: list[str] = []
         keys: list[str] = []
-        for s in window_strikes:
+        for s in ce_strikes:
             if s in ce_dict and ce_dict[s].get("instrument_key"):
                 ck = ce_dict[s]["instrument_key"]
                 ce_keys.append(ck)
                 keys.append(ck)
+        for s in pe_strikes:
             if s in pe_dict and pe_dict[s].get("instrument_key"):
                 pk = pe_dict[s]["instrument_key"]
                 pe_keys.append(pk)
@@ -921,21 +928,17 @@ class GapEntryStrategyEngine:
         if existing and existing.get("baseline_prices"):
             st["baseline_prices"] = {k: float(v) for k, v in existing["baseline_prices"].items() if float(v or 0) > 0}
         else:
+            now_dt = self.exchange_now_dt()
+            today_open_ms = int(now_dt.replace(hour=9, minute=15, second=0, microsecond=0).timestamp() * 1000)
             st["baseline_prices"] = {}
             for k in l_keys:
                 c = self.hot_cache.get(k, {})
-                bid_p = float(c.get("bid_price") or 0.0)
-                ask_p = float(c.get("ask_price") or 0.0)
-                ltp_p = float(c.get("ltp") or 0.0)
-                # Brief Section 3 #8: Stocks use mid-price (bid+ask)/2 if valid, fallback to live trade ltp (NEVER prev_close)
-                if bid_p > 0 and ask_p > 0 and ask_p >= bid_p:
-                    snap_p = round((bid_p + ask_p) / 2.0, 2)
-                elif ltp_p > 0:
-                    snap_p = ltp_p
-                else:
-                    snap_p = 0.0
-                if snap_p > 0.0:
-                    st["baseline_prices"][k] = snap_p
+                ltp_p, valid_p = self._effective_option_price(
+                    c, is_stock=True, today_open_ms=today_open_ms, check_fresh_open=(self.re_eval_min_interval_sec > 0),
+                )
+                # Strictly post-09:15:00 original WebSocket live LTP (never yesterday cached 15:39:xx or prev_close)
+                if valid_p and ltp_p > 0.0:
+                    st["baseline_prices"][k] = ltp_p
 
         self._recompute_unified_baseline_sums(st)
         st["snapshot_taken"] = True
@@ -1048,10 +1051,16 @@ class GapEntryStrategyEngine:
                         continue
 
                     u_key = t.get("underlying_key") or NIFTY_KEY
+                    is_p1_resume = (t.get("strategy") == "PATH_1_0915" or str(t.get("trade_id", "")).startswith("GAP-"))
                     if u_key in self.index_underlyings:
+                        if is_p1_resume:
+                            self.index_underlyings[u_key]["path1_position"] = t
+                        else:
+                            self.index_underlyings[u_key]["path2_position"] = t
                         self.index_underlyings[u_key]["current_position"] = t
                         self.index_underlyings[u_key]["state"] = "HOLDING"
                     elif u_key in self.stock_underlyings:
+                        self.stock_underlyings[u_key]["path2_position"] = t
                         self.stock_underlyings[u_key]["current_position"] = t
                         self.stock_underlyings[u_key]["state"] = "HOLDING"
 
@@ -1252,32 +1261,55 @@ class GapEntryStrategyEngine:
 
         ce_basket_keys: list[str] = []
         pe_basket_keys: list[str] = []
+        path1_ce_keys: list[str] = []
+        path1_pe_keys: list[str] = []
         keys: list[str] = []
 
         if all_strikes:
             nearest_atm = min(all_strikes, key=lambda s: abs(s - atm_strike))
             atm_strike = nearest_atm
-            atm_idx = all_strikes.index(nearest_atm)
-            start_idx = max(0, atm_idx - 10)
-            end_idx = min(len(all_strikes), start_idx + 21)
-            if end_idx - start_idx < 21 and len(all_strikes) >= 21:
-                start_idx = max(0, end_idx - 21)
-            selected_strikes = all_strikes[start_idx:end_idx]
 
-            for s in selected_strikes:
+            # Strategy 2 (Indices Sum Signal): Strictly ATM + 10 ITM per side (11 CE + 11 PE = 22 contracts, ZERO OTM)
+            ce_s2_strikes = sorted([s for s in all_strikes if s <= atm_strike], reverse=True)[:11]
+            pe_s2_strikes = sorted([s for s in all_strikes if s >= atm_strike])[:11]
+
+            # Strategy 1 (First Positive Tick): Strictly ATM + 5 ITM per side (6 CE + 6 PE = 12 contracts, ZERO OTM)
+            ce_itm_strikes = ce_s2_strikes[:6]
+            pe_itm_strikes = pe_s2_strikes[:6]
+
+            for s in ce_s2_strikes:
                 c = ce_dict.get(s)
                 if c and c.get("instrument_key"):
                     keys.append(c["instrument_key"])
                     ce_basket_keys.append(c["instrument_key"])
+            for s in pe_s2_strikes:
                 p = pe_dict.get(s)
                 if p and p.get("instrument_key"):
                     keys.append(p["instrument_key"])
                     pe_basket_keys.append(p["instrument_key"])
 
+            for s in ce_itm_strikes:
+                c = ce_dict.get(s)
+                if c and c.get("instrument_key"):
+                    path1_ce_keys.append(c["instrument_key"])
+            for s in pe_itm_strikes:
+                p = pe_dict.get(s)
+                if p and p.get("instrument_key"):
+                    path1_pe_keys.append(p["instrument_key"])
+
+        path1_keys = path1_ce_keys + path1_pe_keys
+        itm_depth = max(1, int(getattr(self, "entry_itm_depth", 2)))
+        target_ce = path1_ce_keys[min(itm_depth, len(path1_ce_keys) - 1)] if path1_ce_keys else None
+        target_pe = path1_pe_keys[min(itm_depth, len(path1_pe_keys) - 1)] if path1_pe_keys else None
+
         if underlying_key in self.index_underlyings:
             self.index_underlyings[underlying_key]["planned_keys"] = keys
             self.index_underlyings[underlying_key]["ce_basket_keys"] = ce_basket_keys
             self.index_underlyings[underlying_key]["pe_basket_keys"] = pe_basket_keys
+            self.index_underlyings[underlying_key]["path1_keys"] = path1_keys
+            self.index_underlyings[underlying_key]["path1_key_set"] = set(path1_keys)
+            self.index_underlyings[underlying_key]["path1_target_ce"] = target_ce
+            self.index_underlyings[underlying_key]["path1_target_pe"] = target_pe
             self.index_underlyings[underlying_key]["atm_strike"] = atm_strike
             if self.index_underlyings[underlying_key]["state"] == "SETUP":
                 self.index_underlyings[underlying_key]["state"] = "PLANNING"
@@ -1349,6 +1381,8 @@ class GapEntryStrategyEngine:
                 idx_state = self.index_underlyings.get(ukey)
                 if not idx_state or not idx_state.get("enabled", True):
                     continue
+                if idx_state.get("premarket_locked_date") == today_s and idx_state.get("locked_keys"):
+                    continue
                 if idx_state.get("snapshot_taken") and idx_state.get("locked_keys"):
                     continue
 
@@ -1411,6 +1445,7 @@ class GapEntryStrategyEngine:
                     except Exception:
                         pass
 
+                idx_state["premarket_locked_date"] = today_s
                 idx_state["state"] = "LOCKED"
                 if ukey == NIFTY_KEY:
                     self.locked_keys = list(idx_state["locked_keys"])
@@ -1523,21 +1558,17 @@ class GapEntryStrategyEngine:
                 if restored_prices and len(restored_prices) >= len(basket_set) * 0.8:
                     idx_state["baseline_prices"] = restored_prices
                 else:
+                    now_dt = self.exchange_now_dt()
+                    today_open_ms = int(now_dt.replace(hour=9, minute=15, second=0, microsecond=0).timestamp() * 1000)
                     idx_state["baseline_prices"] = {}
                     for k in ce_b_keys + pe_b_keys:
                         c = self.hot_cache.get(k, {})
-                        ltp_v = float(c.get("ltp") or 0.0)
-                        bid_p = float(c.get("bid_price") or 0.0)
-                        ask_p = float(c.get("ask_price") or 0.0)
-                        if ltp_v > 0.0:
-                            snap_p = ltp_v
-                        elif bid_p > 0.0 and ask_p > 0.0 and ask_p >= bid_p:
-                            snap_p = round((bid_p + ask_p) / 2.0, 2)
-                        else:
-                            # Never use prev_close; leave absent so first fresh 09:15+ tick locks it
-                            snap_p = 0.0
-                        if snap_p > 0.0:
-                            idx_state["baseline_prices"][k] = snap_p
+                        ltp_v, valid_v = self._effective_option_price(
+                            c, is_stock=False, today_open_ms=today_open_ms, check_fresh_open=(self.re_eval_min_interval_sec > 0),
+                        )
+                        # Strictly post-09:15:00 original WebSocket live LTP (never yesterday 15:39:xx or prev_close)
+                        if valid_v and ltp_v > 0.0:
+                            idx_state["baseline_prices"][k] = ltp_v
 
                 for k, bp in idx_state["baseline_prices"].items():
                     if k in idx_snap:
@@ -1606,33 +1637,28 @@ class GapEntryStrategyEngine:
         return None, False
 
     @staticmethod
-    def _effective_option_price(c: dict[str, Any], is_stock: bool, max_spread_pct: float = 5.0, min_prem: float = 5.0) -> tuple[float, bool]:
+    def _effective_option_price(
+        c: dict[str, Any],
+        is_stock: bool = False,
+        max_spread_pct: float = 0.0,
+        min_prem: float = 0.0,
+        today_open_ms: int = 0,
+        check_fresh_open: bool = False,
+    ) -> tuple[float, bool]:
         """
-        Returns (effective_price, is_valid).
-        For stocks (Brief Section 3 #8): uses mid-price (bid+ask)/2 if valid;
-        skips strikes with spread > max_spread_pct (5%) or premium < min_prem (Rs 5).
-        For indices: uses live ltp (or mid-price if ltp unavailable).
+        Returns (live_ltp, is_valid).
+        Strictly uses original WebSocket live LTP > 0 (no mid-price, no spread/penny filters, no OTM).
+        When check_fresh_open=True and last_trade_ms is present, rejects pre-09:15:00 stale cached ticks
+        so slow stocks only lock & backfill on genuine post-open live trades.
         """
-        bid = float(c.get("bid_price") or 0.0)
-        ask = float(c.get("ask_price") or 0.0)
         ltp = float(c.get("ltp") or 0.0)
-
-        if is_stock:
-            if bid > 0.0 and ask > 0.0 and ask >= bid:
-                mid = round((bid + ask) / 2.0, 2)
-                spread_pct = ((ask - bid) / mid) * 100.0 if mid > 0 else 999.0
-                if spread_pct > max_spread_pct or mid < min_prem:
-                    return 0.0, False
-                return mid, True
-            if ltp >= min_prem:
-                return ltp, True
+        if ltp <= 0.0:
             return 0.0, False
-        else:
-            if ltp > 0.0:
-                return ltp, True
-            if bid > 0.0 and ask > 0.0 and ask >= bid:
-                return round((bid + ask) / 2.0, 2), True
-            return 0.0, False
+        if check_fresh_open and today_open_ms > 0:
+            lt_ms = c.get("last_trade_ms")
+            if lt_ms is not None and int(lt_ms) < today_open_ms:
+                return 0.0, False
+        return ltp, True
 
     def evaluate_sum_signal(
         self,
@@ -1652,8 +1678,10 @@ class GapEntryStrategyEngine:
         - Independent per-symbol confirmation timer (whipsaw_sec, default 300s).
         """
         with self._lock:
-            now_dt = datetime.now(IST)
+            now_dt = self.exchange_now_dt()
             now_time_hms = now_dt.strftime("%H:%M:%S")
+            today_open_ms = int(now_dt.replace(hour=9, minute=15, second=0, microsecond=0).timestamp() * 1000)
+            fresh_open_chk = (self.re_eval_min_interval_sec > 0 and not force)
             now_ts = time.time()
 
             idx_state, is_stock = self._get_underlying_state(underlying_key)
@@ -1693,11 +1721,7 @@ class GapEntryStrategyEngine:
                     if float(b_prices.get(k) or 0.0) <= 0.0:
                         c = self.hot_cache.get(k)
                         if c:
-                            eff_p, valid_p = self._effective_option_price(
-                                c, is_stock=is_stock,
-                                max_spread_pct=self.max_stock_spread_pct,
-                                min_prem=self.min_stock_basket_premium,
-                            )
+                            eff_p, valid_p = self._effective_option_price(c, is_stock=is_stock, today_open_ms=today_open_ms, check_fresh_open=fresh_open_chk)
                             if valid_p and eff_p > 0.0:
                                 b_prices[k] = eff_p
                                 idx_state.setdefault("baseline_prices", {})[k] = eff_p
@@ -1709,11 +1733,7 @@ class GapEntryStrategyEngine:
                 c = self.hot_cache.get(k)
                 if not c:
                     continue
-                eff_p, valid_p = self._effective_option_price(
-                    c, is_stock=is_stock,
-                    max_spread_pct=self.max_stock_spread_pct,
-                    min_prem=self.min_stock_basket_premium,
-                )
+                eff_p, valid_p = self._effective_option_price(c, is_stock=is_stock, today_open_ms=today_open_ms, check_fresh_open=fresh_open_chk)
                 if not valid_p or eff_p <= 0.0:
                     continue
                 if has_per_strike_base:
@@ -1729,11 +1749,7 @@ class GapEntryStrategyEngine:
                 c = self.hot_cache.get(k)
                 if not c:
                     continue
-                eff_p, valid_p = self._effective_option_price(
-                    c, is_stock=is_stock,
-                    max_spread_pct=self.max_stock_spread_pct,
-                    min_prem=self.min_stock_basket_premium,
-                )
+                eff_p, valid_p = self._effective_option_price(c, is_stock=is_stock, today_open_ms=today_open_ms, check_fresh_open=fresh_open_chk)
                 if not valid_p or eff_p <= 0.0:
                     continue
                 if has_per_strike_base:
@@ -1782,11 +1798,7 @@ class GapEntryStrategyEngine:
                         continue
                     c = self.hot_cache.get(k)
                     if c:
-                        eff_p, valid_p = self._effective_option_price(
-                            c, is_stock=is_stock,
-                            max_spread_pct=self.max_stock_spread_pct,
-                            min_prem=self.min_stock_basket_premium,
-                        )
+                        eff_p, valid_p = self._effective_option_price(c, is_stock=is_stock, today_open_ms=today_open_ms, check_fresh_open=fresh_open_chk)
                         if valid_p and eff_p > 0.0:
                             new_bp[k] = eff_p
                 if new_bp:
@@ -1908,31 +1920,31 @@ class GapEntryStrategyEngine:
                         if len(self.momentum_history) > 500:
                             self.momentum_history.pop(0)
 
-                if hasattr(self, "database") and self.database:
-                    try:
-                        log_rec = {
-                            "log_date": ist_now.strftime("%Y-%m-%d"),
-                            "timestamp_ist": ist_now.strftime("%H:%M:%S"),
-                            "timestamp_ms": int(now_ts * 1000),
-                            "underlying_key": underlying_key,
-                            "index_name": raw_n,
-                            "prev_ce_pct": prev_ce,
-                            "ce_pct": ce_pct,
-                            "delta_ce": delta_ce,
-                            "prev_pe_pct": prev_pe,
-                            "pe_pct": pe_pct,
-                            "delta_pe": delta_pe,
-                            "score": score,
-                            "raw_signal": raw_signal,
-                            "hold_sec": round(elapsed_sec),
-                            "confirmed": bool(confirmed),
-                        }
-                        if hasattr(self.database, "enqueue_momentum_log"):
-                            self.database.enqueue_momentum_log(log_rec)
-                        else:
-                            self.database.insert_momentum_log(log_rec)
-                    except Exception:
-                        pass
+                    if hasattr(self, "database") and self.database:
+                        try:
+                            log_rec = {
+                                "log_date": ist_now.strftime("%Y-%m-%d"),
+                                "timestamp_ist": ist_now.strftime("%H:%M:%S"),
+                                "timestamp_ms": int(now_ts * 1000),
+                                "underlying_key": underlying_key,
+                                "index_name": raw_n,
+                                "prev_ce_pct": prev_ce,
+                                "ce_pct": ce_pct,
+                                "delta_ce": delta_ce,
+                                "prev_pe_pct": prev_pe,
+                                "pe_pct": pe_pct,
+                                "delta_pe": delta_pe,
+                                "score": score,
+                                "raw_signal": raw_signal,
+                                "hold_sec": round(elapsed_sec),
+                                "confirmed": bool(confirmed),
+                            }
+                            if hasattr(self.database, "enqueue_momentum_log"):
+                                self.database.enqueue_momentum_log(log_rec)
+                            else:
+                                self.database.insert_momentum_log(log_rec)
+                        except Exception:
+                            pass
 
                 idx_state["_last_momentum_event"] = {
                     "ce_pct": ce_pct,
@@ -1961,23 +1973,8 @@ class GapEntryStrategyEngine:
                     return None
                 side = "CE" if confirmed == "CE Buy" else "PE"
 
-                # Prevent unintended double exposure on the same symbol if Path 1 is still open
-                if not is_stock and not getattr(self, "allow_double_exposure", False) and idx_state.get("path1_position"):
-                    return None
-
-                # Check 15-minute cooldown for same direction
-                cooldown_until = idx_state.get("cooldown_until")
-                if cooldown_until and now_dt < cooldown_until:
-                    if idx_state.get("last_closed_side") == side:
-                        return None
-
-                max_t = idx_state.get("max_trades_per_day", self.stock_max_trades_per_day if is_stock else self.max_trades_per_day)
-                cnt_key = "today_trades_count" if is_stock else "path2_trades_count"
-                if idx_state.get(cnt_key, 0) >= max_t:
-                    return None
-
-                loss_lim = idx_state.get("daily_loss_limit_inr", self.daily_loss_limit_inr)
-                if idx_state.get("realized_pnl", 0.0) <= -loss_lim:
+                # Strategy 2 operates 100% independently from Strategy 1 unless explicitly disabled
+                if not is_stock and not getattr(self, "allow_double_exposure", True) and idx_state.get("path1_position"):
                     return None
 
                 if not force and (now_time_hms < self.entry_start_time or now_time_hms >= self.entry_end_time):
@@ -2041,14 +2038,12 @@ class GapEntryStrategyEngine:
         min_prem = float(getattr(self, "min_entry_premium", 50.0))
         max_prem = float(getattr(self, "max_entry_premium", 2500.0))
 
-        # Isolate strict ITM strikes ordered from ITM 1 outward (CE: below spot desc; PE: above spot asc)
+        # Isolate strict ITM strikes ordered from ITM 1 outward (CE: below spot desc; PE: above spot asc) — ZERO OTM fallback
         if spot and spot > 0:
             if side == "CE":
                 itm_cands = sorted([c for c in candidates if float(c.get("strike") or 0.0) < spot], key=lambda c: float(c.get("strike") or 0.0), reverse=True)
-                otm_cands = sorted([c for c in candidates if float(c.get("strike") or 0.0) >= spot], key=lambda c: float(c.get("strike") or 0.0))
             else:
                 itm_cands = sorted([c for c in candidates if float(c.get("strike") or 0.0) > spot], key=lambda c: float(c.get("strike") or 0.0))
-                otm_cands = sorted([c for c in candidates if float(c.get("strike") or 0.0) <= spot], key=lambda c: float(c.get("strike") or 0.0), reverse=True)
             ordered = []
             # Prioritize requested ITM depth index (0-based = itm_depth - 1) first, then nearby ITM strikes
             if len(itm_cands) >= itm_depth:
@@ -2056,7 +2051,6 @@ class GapEntryStrategyEngine:
             for idx_c, c in enumerate(itm_cands):
                 if idx_c != itm_depth - 1:
                     ordered.append(c)
-            ordered.extend(otm_cands)
         else:
             ordered = candidates
 
@@ -2089,11 +2083,7 @@ class GapEntryStrategyEngine:
 
         ask = float(winner.get("ask_price") or 0.0)
         ltp = float(winner.get("ltp") or 0.0)
-        bid = float(winner.get("bid_price") or 0.0)
-        if is_stock and bid > 0 and ask > 0:
-            ref_price = ask if self.mode != "paper" else round((bid + ask) / 2.0, 2)
-        else:
-            ref_price = ask if ask > 0 else (ltp if ltp > 0 else 0.0)
+        ref_price = ask if ask > 0 else (ltp if ltp > 0 else 0.0)
         if ref_price <= 0.0:
             LOGGER.warning("ORDER REJECTED: No live quotes for %s (%s)", winner.get("trading_symbol"), winner.get("instrument_key"))
             return None
@@ -2161,8 +2151,41 @@ class GapEntryStrategyEngine:
 
         try:
             self.database.insert_strategy_trade(trade)
+            self.database.insert_strategy_signal({
+                "timestamp_ist": trade["entry_time_ist"],
+                "timestamp_ms": trade["entry_timestamp_ms"],
+                "instrument_name": idx_st.get("name") or idx_st.get("symbol") or underlying_key,
+                "side": side,
+                "strike": winner.get("strike"),
+                "contract_key": trade["instrument_key"],
+                "ltp": entry_price,
+                "prev_ltp": ref_price,
+                "qty_delta": total_qty,
+                "value_lakhs": round((entry_price * total_qty) / 100000.0, 2),
+                "day_high": entry_price,
+                "prev_close": ref_price,
+                "bid_price": float(winner.get("bid_price") or entry_price),
+                "ask_price": ask or entry_price,
+                "spread_pct": 0.0,
+                "oi_change": 0.0,
+                "confidence": f"SUM SCORE {idx_st.get('score', 0.0):+.2f}%",
+                "action_taken": f"ENTERED_BUY_{side}",
+            })
         except Exception as exc:
             LOGGER.error("DB insert error for Strategy 2 trade %s: %s", underlying_key, exc)
+
+        try:
+            with open(self.csv_path, "a", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow([
+                    trade_id, trade["trade_date"], trade["side"], trade["symbol"],
+                    winner.get("strike"), lots, total_qty, trade["entry_time_ist"],
+                    entry_price, "", "", "", 0.0, 0.0, "OPEN",
+                    trade["spot_price"], winner.get("strike"), f"SUM {idx_st.get('score', 0.0):+.2f}%",
+                    trade["bot_latency_ms"], trade["network_latency_ms"],
+                ])
+        except Exception as exc:
+            LOGGER.error("CSV append error for Strategy 2 trade %s: %s", underlying_key, exc)
 
         LOGGER.info(
             "SUM SIGNAL TRADE EXECUTED for %s: %s at %.2f (ITM-%d, SL: %.2f [-20%%], TGT: %.2f [+40%%], Score: %s)",
@@ -2276,16 +2299,10 @@ class GapEntryStrategyEngine:
                 for row in top_bull + top_bear:
                     sym = row["symbol"]
                     st = self.stock_underlyings.get(sym)
+                    # Top-3 rule: if already holding an open position, ignore; if SL hit (CLOSED) & returns to Top-3, re-enter
                     if not st or st.get("path2_position") is not None:
                         continue
                     side = "CE" if row["confirmed_signal"] == "CE Buy" else "PE"
-                    cd_until = st.get("cooldown_until")
-                    if cd_until and now_dt < cd_until and st.get("last_closed_side") == side:
-                        continue
-                    if st.get("today_trades_count", 0) >= st.get("max_trades_per_day", self.stock_max_trades_per_day):
-                        continue
-                    if st.get("realized_pnl", 0.0) <= -st.get("daily_loss_limit_inr", self.daily_loss_limit_inr):
-                        continue
                     self._enter_sum_signal_trade(underlying_key=sym, side=side)
 
             self._stock_rankings = rankings
@@ -2298,43 +2315,111 @@ class GapEntryStrategyEngine:
             }
 
     def evaluate_all_active_underlyings(self) -> list[dict[str, Any]]:
-        """Evaluates all 53 underlyings (3 Indices + 50 NIFTY Stocks) every second."""
+        """Evaluates all 53 underlyings (3 Indices + 50 NIFTY Stocks) strictly every 1 second."""
         trades: list[dict[str, Any]] = []
-        now_dt = datetime.now(IST)
+        now_dt = self.exchange_now_dt()
         now_hms = now_dt.strftime("%H:%M:%S")
         if not (self.entry_start_time <= now_hms < "15:30:00"):
             return trades
 
+        now_ts = time.time()
         with self._lock:
-            for ukey, idx_st in self.index_underlyings.items():
-                if idx_st.get("enabled", True):
-                    t = self.evaluate_sum_signal(underlying_key=ukey)
-                    if t and isinstance(t, dict) and t.get("status") == "OPEN":
-                        trades.append(t)
+            if now_ts - self._last_index_eval_ts >= 1.0:
+                self._last_index_eval_ts = now_ts
+                for ukey, idx_st in self.index_underlyings.items():
+                    if idx_st.get("enabled", True):
+                        t = self.evaluate_sum_signal(underlying_key=ukey)
+                        if t and isinstance(t, dict) and t.get("status") == "OPEN":
+                            trades.append(t)
 
             # Every-second ranking & evaluation of all 50 NIFTY stocks
-            if time.time() - self._last_stock_rank_ts >= 1.0:
-                self._last_stock_rank_ts = time.time()
+            if now_ts - self._last_stock_rank_ts >= 1.0:
+                self._last_stock_rank_ts = now_ts
                 self.evaluate_all_stocks_ranking(allow_entries=True)
 
         return trades
 
+    def export_indices_momentum_csv(self, trade_date: str | None = None) -> str | None:
+        """Auto-exports today's full SQLite Indices momentum log into a daily CSV after market cutoff."""
+        tdate = trade_date or datetime.now(IST).strftime("%Y-%m-%d")
+        if not hasattr(self, "database") or not self.database:
+            return None
+        try:
+            logs = self.database.get_momentum_logs(date=tdate, limit=200000)
+        except Exception as exc:
+            LOGGER.error("Failed reading momentum_logs for CSV export: %s", exc)
+            return None
+
+        # Keep strictly Index rows in the Indices Momentum EOD CSV archive
+        index_keys = set(self.index_underlyings.keys())
+        logs = [r for r in logs if (r.get("underlying_key") in index_keys)]
+
+        export_dir = Path("exports")
+        export_dir.mkdir(parents=True, exist_ok=True)
+        out_path = export_dir / f"indices_momentum_{tdate}.csv"
+        fieldnames = [
+            "log_date", "timestamp_ist", "underlying_key", "index_name",
+            "prev_ce_pct", "ce_pct", "delta_ce",
+            "prev_pe_pct", "pe_pct", "delta_pe",
+            "score", "raw_signal", "hold_sec", "confirmed",
+        ]
+        try:
+            with open(out_path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                for row in sorted(logs, key=lambda r: int(r.get("timestamp_ms") or 0)):
+                    writer.writerow({k: row.get(k, "") for k in fieldnames})
+            LOGGER.info("Exported %d momentum log rows to %s", len(logs), out_path)
+            return str(out_path)
+        except Exception as exc:
+            LOGGER.error("Failed writing indices momentum CSV %s: %s", out_path, exc)
+            return None
+
     # -------------------------------------------------------------------------
-    # Ingesting Real-Time Market Ticks
+    # Ingesting Real-Time Market Ticks & Exchange Clock Sync
     # -------------------------------------------------------------------------
+
+    def _update_exchange_clock_offset(self, tick: dict[str, Any]) -> int:
+        """
+        Synchronizes live clock offset from genuine fresh exchange ticks (ignoring yesterday 15:39:xx cached packets).
+        Returns raw exchange_timestamp_ms (0 if absent).
+        """
+        raw_exch_ms = int(tick.get("exchange_timestamp_ms") or 0)
+        if raw_exch_ms > 0 and self.re_eval_min_interval_sec > 0:
+            recv_ms = int(tick.get("received_timestamp_ms") or (time.time() * 1000.0))
+            delta_ms = float(raw_exch_ms - recv_ms)
+            # Only calibrate from live ticks within +-15 seconds of wall clock (blocks 15:39:xx yesterday data)
+            if abs(delta_ms) <= 15000.0:
+                if self._clock_offset_samples == 0:
+                    self.exchange_clock_offset_ms = delta_ms
+                else:
+                    self.exchange_clock_offset_ms = (0.8 * self.exchange_clock_offset_ms) + (0.2 * delta_ms)
+                self._clock_offset_samples += 1
+        return raw_exch_ms
+
+    def exchange_now_dt(self) -> datetime:
+        """Returns current IST datetime aligned to live exchange clock offset."""
+        base_dt = datetime.now(IST)
+        if self.re_eval_min_interval_sec == 0.0:
+            return base_dt
+        offset_ms = float(getattr(self, "exchange_clock_offset_ms", 0.0) or 0.0)
+        if offset_ms == 0.0:
+            return base_dt
+        return datetime.fromtimestamp((base_dt.timestamp() * 1000.0 + offset_ms) / 1000.0, IST)
 
     def on_tick(self, tick: dict[str, Any]) -> dict[str, Any] | None:
         """
         Ingests every incoming tick from WebSocket.
         1. If spot index tick: updates spot, auto-plans, checks schedule clocks.
-        2. If locked contract tick: updates hot cache, re-evaluates OI build-up table.
+        2. If locked contract tick: updates hot cache, triggers Strategy 1 & Strategy 2.
         """
         t_recv_perf = time.perf_counter()
         inst_key = str(tick.get("instrument_key") or "")
         ltp = float(tick.get("ltp") or 0.0)
-        ts_ms = int(tick.get("exchange_timestamp_ms") or tick.get("received_timestamp_ms") or time.time() * 1000)
+        raw_exch_ms = self._update_exchange_clock_offset(tick)
+        ts_ms = int(raw_exch_ms or tick.get("received_timestamp_ms") or time.time() * 1000)
 
-        now_dt = datetime.now(IST)
+        now_dt = self.exchange_now_dt()
         now_time_hms = now_dt.strftime("%H:%M:%S")
         # In replay/test mode (re_eval_min_interval_sec == 0), honor explicit tick ISO timestamp if provided
         if self.re_eval_min_interval_sec == 0.0 and isinstance(tick.get("timestamp"), str) and "T" in tick["timestamp"]:
@@ -2345,8 +2430,8 @@ class GapEntryStrategyEngine:
                 pass
 
         # --- 1. SPOT INDEX OR CASH STOCK TICK ---
-        eq_sym = self._key_to_underlying.get(inst_key)
-        if eq_sym and eq_sym in self.stock_underlyings:
+        eq_sym = self._eq_key_to_symbol.get(inst_key)
+        if eq_sym and eq_sym in self.stock_underlyings and inst_key == self.stock_underlyings[eq_sym].get("key"):
             self.last_tick_time = time.time()
             st_obj = self.stock_underlyings[eq_sym]
             if ltp > 0:
@@ -2405,21 +2490,19 @@ class GapEntryStrategyEngine:
                         if idx_st.get("state") not in ("ARMED", "ORDER_SENT", "HOLDING", "CLOSED"):
                             if not idx_st.get("locked_keys"):
                                 self.lock_contracts(underlying_key=inst_key)
-                            self.take_snapshot(underlying_key=inst_key)
                             idx_st["state"] = "ARMED"
                             if inst_key == NIFTY_KEY:
                                 self.state = "ARMED"
-                            LOGGER.info("09:15:00 MARKET OPEN for %s: State -> ARMED (Watching for first positive tick).", inst_key)
+                            LOGGER.info("09:15:00 MARKET OPEN for %s: State -> ARMED (Strategy 1 zero-snapshot fast-path).", inst_key)
 
-                # Schedule checks
+                # Schedule checks (zero blocking DB snapshot on spot tick thread)
                 if now_time_hms >= market_open_hms and idx_st.get("state") in ("LOCKED", "PLANNING", "SETUP", "DATA_COLLECTION"):
                     if not idx_st.get("locked_keys"):
                         self.lock_contracts(underlying_key=inst_key)
-                    self.take_snapshot(underlying_key=inst_key)
                     idx_st["state"] = "ARMED"
                     if inst_key == NIFTY_KEY:
                         self.state = "ARMED"
-                    LOGGER.info("09:15:00 REACHED for %s: State -> ARMED (Watching for first positive tick).", inst_key)
+                    LOGGER.info("09:15:00 REACHED for %s: State -> ARMED (Watching Strategy 1 positive tick).", inst_key)
 
             return None
 
@@ -2612,9 +2695,9 @@ class GapEntryStrategyEngine:
                 return None
 
             # =========================================================================
-            # STRATEGY 2: LIVE % MOMENTUM EVALUATION (Independent of Strategy 1)
+            # STRATEGY 2: LIVE % MOMENTUM EVALUATION (1-sec scheduled in live; synchronous in replay tests)
             # =========================================================================
-            if now_time_hms >= self.entry_start_time and not idx_st.get("path2_position"):
+            if self.re_eval_min_interval_sec == 0.0 and now_time_hms >= self.entry_start_time and not idx_st.get("path2_position"):
                 trade = self.evaluate_sum_signal(underlying_key=idx_key, trigger_ms=ts_ms)
                 if trade and isinstance(trade, dict) and trade.get("status") == "OPEN":
                     return trade
@@ -2629,24 +2712,36 @@ class GapEntryStrategyEngine:
                 return None
 
             # =========================================================================
-            # STRATEGY 1: FIRST POSITIVE TICK EVALUATION (Rule R8 strictly 09:15 to 09:18)
+            # STRATEGY 1: FIRST POSITIVE TICK EVALUATION (09:15 -> 09:18, ATM + 5 ITM only, NO OTM)
             # =========================================================================
-            if self.re_eval_min_interval_sec > 0 and now_time_hms >= self.entry_start_time:
+            if self.re_eval_min_interval_sec > 0 and now_time_hms >= self.path1_end_time:
                 idx_st["path1_done"] = True
                 if idx_key == NIFTY_KEY:
                     self.path1_done = True
             elif idx_st.get("state") in ("ARMED", "LOCKED") and not idx_st.get("path1_position") and not idx_st.get("path1_done"):
+                # Strategy 1 watches only ATM + 5 ITM contracts (NO OTM); allow fallback if test manually replaces locked_keys
+                p1_set = idx_st.get("path1_key_set")
+                l_keys_cur = idx_st.get("locked_keys") or []
+                if p1_set and (not l_keys_cur or any(k in p1_set for k in l_keys_cur)):
+                    if inst_key not in p1_set:
+                        return None
+
+                # Zero-PC-Clock-Dependence Guard: in live mode require genuine post-open exchange tick (>= 09:15:00.000 today)
+                today_open_ms = int(now_dt.replace(hour=9, minute=15, second=0, microsecond=0).timestamp() * 1000)
+                if self.re_eval_min_interval_sec > 0 and raw_exch_ms < today_open_ms:
+                    return None
+
                 ref = entry.get("ref_ltp")
                 ref_src = entry.get("ref_source")
                 if ref is None or float(ref or 0.0) <= 0.0 or ref_src == "MISSING_091455":
-                    # Brief Req #3 / Instr #3: If 09:14:55 price is 0 or missing, log it and capture real non-zero price WITHOUT false positive trigger
+                    # If 09:14:55 price is 0 or missing, log it and capture real non-zero price WITHOUT false positive trigger
                     if ltp > 0:
                         LOGGER.info("09:14:55 reference missing/zero for %s (%s) — recording initial opening tick %.2f (skipping false >0 trigger).", entry.get("trading_symbol"), idx_key, ltp)
                         entry["ref_ltp"] = ltp
                         entry["ref_source"] = "initial_tick"
                     return None
 
-                # Rule R8: Fresh trade strictly above real non-zero ref_ltp
+                # Rule R8: Fresh post-open trade strictly above ref_ltp -> direct immediate entry on THIS ticking contract (Option 1)
                 if ltp > float(ref):
                     chosen_side = entry.get("side") or ("CE" if "CE" in entry.get("trading_symbol", "") else "PE")
                     LOGGER.info(
@@ -2657,22 +2752,16 @@ class GapEntryStrategyEngine:
                     if idx_key == NIFTY_KEY:
                         self.state = "ORDER_SENT"
 
-                    winner = self._select_itm_strike(
-                        idx_key, chosen_side,
-                        spot=idx_st.get("spot_price"),
-                        allowed_keys=idx_st.get("locked_keys"),
-                    )
-                    if not winner:
-                        winner = self._select_best_strike(chosen_side, locked_keys=idx_st.get("locked_keys"))
-                    if not winner:
-                        winner = entry
-
-                    trigger_time_str = now_dt.strftime("%H:%M:%S.%f")[:-3]
+                    # Direct Entry on the exact contract that produced the live 09:15:00+ positive tick (zero blind cross-contract fill)
+                    winner = entry
+                    trigger_ms = raw_exch_ms if (self.re_eval_min_interval_sec > 0 and raw_exch_ms >= today_open_ms) else ts_ms
+                    trigger_dt = datetime.fromtimestamp(trigger_ms / 1000.0, IST) if (self.re_eval_min_interval_sec > 0 and raw_exch_ms >= today_open_ms) else now_dt
+                    trigger_time_str = trigger_dt.strftime("%H:%M:%S.%f")[:-3]
                     trade = self._execute_positive_tick_entry(
                         winner=winner,
                         side=chosen_side,
                         trigger_time_str=trigger_time_str,
-                        trigger_ms=ts_ms,
+                        trigger_ms=trigger_ms,
                         underlying_key=idx_key,
                         t_recv_perf=t_recv_perf,
                     )
@@ -2757,7 +2846,14 @@ class GapEntryStrategyEngine:
 
             ask = float(winner.get("ask_price") or 0.0)
             ltp = float(winner.get("ltp") or 0.0)
-            ref_price = ask if ask > 0 else (ltp if ltp > 0 else 0.0)
+            # Stale-Ask Guard: on opening millisecond packets Upstox depth can lag behind live ltp
+            # (e.g., ask=174.0 while live open trade ltp=240.30). Reject stale ask < 90% of ltp.
+            if ask > 0 and (ltp <= 0 or ask >= ltp * 0.90):
+                ref_price = ask
+            elif ltp > 0:
+                ref_price = ltp
+            else:
+                ref_price = ask if ask > 0 else 0.0
             if ref_price <= 0.0:
                 LOGGER.warning("ORDER REJECTED: No live quotes (ask=%.2f, ltp=%.2f) for %s (%s)", ask, ltp, winner.get("trading_symbol"), winner.get("instrument_key"))
                 return None
@@ -2947,30 +3043,19 @@ class GapEntryStrategyEngine:
                 idx_st["path1_position"] = None
             else:
                 idx_st["path2_position"] = None
-                idx_st["cooldown_until"] = now_dt + timedelta(minutes=15)
-                idx_st["last_closed_side"] = "CE" if "CE" in pos.get("side", "") else "PE"
 
             idx_st["current_position"] = idx_st.get("path2_position") or idx_st.get("path1_position")
             idx_st["realized_pnl"] = round(idx_st.get("realized_pnl", 0.0) + net_pnl, 2)
-            loss_lim = idx_st.get("daily_loss_limit_inr", self.daily_loss_limit_inr)
-            max_t = idx_state.get("max_trades_per_day", self.max_trades_per_day) if 'idx_state' in locals() and idx_state else idx_st.get("max_trades_per_day", self.max_trades_per_day)
 
-            if reason == "SQUAREOFF_1515" or idx_st["realized_pnl"] <= -loss_lim:
+            if reason == "SQUAREOFF_1515":
                 idx_st["state"] = "CLOSED"
-                if idx_st["realized_pnl"] <= -loss_lim:
-                    msg = f"DAILY LOSS LIMIT REACHED for {idx_st['name']}: Loss ₹{abs(idx_st['realized_pnl']):,.2f} exceeds limit ₹{loss_lim:,.2f}. Trading stopped for today."
-                    LOGGER.warning(msg)
-                    self.add_alert("DAILY_LOSS_LIMIT", msg, level="WARNING", details={"underlying": underlying_key, "loss": idx_st["realized_pnl"], "limit": loss_lim})
             elif is_p1:
                 # Path 1 exit leaves Strategy 2 armed and running
                 idx_st["state"] = "ARMED"
                 LOGGER.info("Index %s Strategy 1 trade exited. State remains ARMED for Strategy 2.", underlying_key)
-            elif idx_st.get("path2_trades_count", 0) < max_t:
-                idx_st["state"] = "ARMED"
-                LOGGER.info("Index %s Strategy 2 auto-rearmed after trade exit (trade #%d of %d max).", underlying_key, idx_st.get("path2_trades_count", 0), max_t)
             else:
-                idx_st["state"] = "CLOSED"
-                LOGGER.info("Index %s completed daily maximum %d trades for Strategy 2. Closed for today.", underlying_key, max_t)
+                idx_st["state"] = "ARMED"
+                LOGGER.info("Index %s Strategy 2 auto-rearmed after trade exit (trade #%d, unlimited re-entry active).", underlying_key, idx_st.get("path2_trades_count", 0))
 
             if underlying_key == NIFTY_KEY:
                 self.current_position = idx_st["current_position"]
@@ -2983,20 +3068,15 @@ class GapEntryStrategyEngine:
                 st["path1_position"] = None
             else:
                 st["path2_position"] = None
-                st["cooldown_until"] = now_dt + timedelta(minutes=15)
-                st["last_closed_side"] = "CE" if "CE" in pos.get("side", "") else "PE"
 
             st["current_position"] = st.get("path2_position") or st.get("path1_position")
             st["realized_pnl"] = round(st.get("realized_pnl", 0.0) + net_pnl, 2)
 
             if reason == "SQUAREOFF_1515":
                 st["state"] = "CLOSED"
-            elif self.stock_max_trades_per_day > 0 and st.get("today_trades_count", 0) >= self.stock_max_trades_per_day:
-                st["state"] = "CLOSED"
-                LOGGER.info("Stock %s completed daily maximum %d trades. Closed for today.", underlying_key, self.stock_max_trades_per_day)
             else:
                 st["state"] = "ARMED"
-                LOGGER.info("Stock %s auto-rearmed after trade exit (trade #%d, 15m same-direction cooldown active).", underlying_key, st.get("today_trades_count", 0))
+                LOGGER.info("Stock %s auto-rearmed after trade exit (trade #%d, immediate Top-3 re-entry active).", underlying_key, st.get("today_trades_count", 0))
 
             # Only unsubscribe if this option key is NOT part of the active 22-strike basket
             basket_set = set(st.get("ce_basket_keys") or []) | set(st.get("pe_basket_keys") or [])
@@ -3486,7 +3566,7 @@ class GapEntryStrategyEngine:
             if "max_entry_premium" in body:
                 self.max_entry_premium = max(self.min_entry_premium + 1.0, float(body["max_entry_premium"]))
             if "whipsaw_sec" in body:
-                self.whipsaw_sec = max(10.0, float(body["whipsaw_sec"]))
+                self.whipsaw_sec = max(1.0, float(body["whipsaw_sec"]))
                 for d in list(self.index_underlyings.values()) + list(self.stock_underlyings.values()):
                     d["whipsaw_sec"] = self.whipsaw_sec
             if "allow_double_exposure" in body:

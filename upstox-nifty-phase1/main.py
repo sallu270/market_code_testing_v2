@@ -61,6 +61,12 @@ def add_cache_headers(response: Response) -> Response:
 
 subscribers: set[queue.Queue[dict[str, Any]]] = set()
 subscribers_lock = threading.RLock()
+shutdown_event = threading.Event()
+_shutdown_lock = threading.Lock()
+_shutdown_done = False
+shutdown_event = threading.Event()
+_shutdown_lock = threading.Lock()
+_shutdown_done = False
 recent_ticks: deque[dict[str, Any]] = deque(maxlen=settings.ui_tick_limit)
 latest_status: dict[str, Any] = {
     "state": "starting",
@@ -135,12 +141,14 @@ feed = DualUpstoxFeed(
 strategy_engine.set_feed(feed)
 
 def candle_housekeeping() -> None:
-    while True:
+    while not shutdown_event.is_set():
         try:
             candle_builder.close_stale_candles()
         except Exception:
-            LOGGER.exception("Candle housekeeping failed.")
-        time.sleep(1)
+            if not shutdown_event.is_set():
+                LOGGER.exception("Candle housekeeping failed.")
+        if shutdown_event.wait(1.0):
+            break
 
 housekeeping_thread = threading.Thread(
     target=candle_housekeeping,
@@ -212,9 +220,9 @@ def strategy_schedule_worker() -> None:
         LOGGER.info("Gap Entry Strategy contracts preloaded across indices & NIFTY 50 stocks.")
 
     last_broadcast_ms = 0
-    while True:
+    while not shutdown_event.is_set():
         try:
-            now_dt = datetime.now(IST)
+            now_dt = strategy_engine.exchange_now_dt() if hasattr(strategy_engine, "exchange_now_dt") else datetime.now(IST)
             now_time = now_dt.strftime("%H:%M:%S")
 
             if strategy_engine.enabled:
@@ -233,21 +241,21 @@ def strategy_schedule_worker() -> None:
                     if hasattr(strategy_engine, "lock_all_stocks"):
                         strategy_engine.lock_all_stocks()
 
-                # Snapshot at 09:15:00: Market Open -> Arm indices for First Positive Tick
-                elif "09:15:00" <= now_time < "09:18:00":
-                    if hasattr(strategy_engine, "snapshot_all_indices"):
-                        strategy_engine.snapshot_all_indices()
-                    elif not getattr(strategy_engine, "snapshot_taken", False):
-                        strategy_engine.take_snapshot()
+                # Snapshot at 09:15:00–09:15:05: Arm Strategy 1 FIRST (zero contention), then capture Strategy 2 baselines
+                elif "09:15:00" <= now_time < "09:15:05":
                     if hasattr(strategy_engine, "arm_all_indices"):
                         strategy_engine.arm_all_indices()
                     elif strategy_engine.state in ("LOCKED", "DATA_COLLECTION", "PLANNING", "SETUP"):
                         strategy_engine.state = "ARMED"
+                    if hasattr(strategy_engine, "snapshot_all_indices"):
+                        strategy_engine.snapshot_all_indices()
+                    elif not getattr(strategy_engine, "snapshot_taken", False):
+                        strategy_engine.take_snapshot()
                     if hasattr(strategy_engine, "snapshot_all_stocks"):
                         strategy_engine.snapshot_all_stocks()
 
-                # From 09:18:00: Evaluation window active
-                elif now_time >= "09:18:00":
+                # From 09:15:05: Strategy 2 evaluation window active across all 53 underlyings (1s cadence)
+                elif now_time >= getattr(strategy_engine, "entry_start_time", "09:15:05"):
                     if hasattr(strategy_engine, "snapshot_all_indices"):
                         strategy_engine.snapshot_all_indices()
                     elif not getattr(strategy_engine, "snapshot_taken", False):
@@ -291,6 +299,7 @@ def strategy_schedule_worker() -> None:
                 # Reset daily flags before 09:14:00
                 if now_time < "09:14:00":
                     strategy_engine._watchlist_built_today = False
+                    strategy_engine._momentum_csv_exported_today = False
 
                 # EOD square-off at 15:15:00 by clock (strictly at live bid)
                 if now_time >= "15:15:00":
@@ -300,6 +309,16 @@ def strategy_schedule_worker() -> None:
                         strategy_engine.manual_exit(reason="SQUAREOFF_1515")
                     if hasattr(strategy_engine, "squareoff_all_stocks_1515"):
                         strategy_engine.squareoff_all_stocks_1515()
+
+                    # Auto-export Indices Momentum Log CSV cleanly once all trades are cut at 15:15:00+
+                    if not getattr(strategy_engine, "_momentum_csv_exported_today", False) and hasattr(strategy_engine, "export_indices_momentum_csv"):
+                        try:
+                            csv_out = strategy_engine.export_indices_momentum_csv(trade_date=now_dt.strftime("%Y-%m-%d"))
+                            strategy_engine._momentum_csv_exported_today = True
+                            if csv_out:
+                                LOGGER.info("15:15:00 EOD Auto-Exported Indices Momentum CSV: %s", csv_out)
+                        except Exception as exc:
+                            LOGGER.warning("Could not auto-export indices momentum CSV: %s", exc)
 
                     # 3:15 PM EOD Watchlist Build (Dr. Vijay Bhilwade Specification)
                     # Evaluates all 50 constituent stocks and records next day's top 10 stocks
@@ -324,8 +343,12 @@ def strategy_schedule_worker() -> None:
                 last_broadcast_ms = cur_ms
 
         except Exception:
-            LOGGER.exception("Error in strategy schedule worker loop")
-        time.sleep(0.5)
+            if not shutdown_event.is_set():
+                LOGGER.exception("Error in strategy schedule worker loop")
+        # High-precision 50ms tick polling around 09:14:50 - 09:15:10 (exchange clock aligned) for instant Strategy 1 arming
+        now_hms = (strategy_engine.exchange_now_dt() if hasattr(strategy_engine, "exchange_now_dt") else datetime.now(IST)).strftime("%H:%M:%S")
+        if shutdown_event.wait(0.05 if "09:14:50" <= now_hms <= "09:15:10" else 0.5):
+            break
 
 strategy_worker_thread = threading.Thread(
     target=strategy_schedule_worker,
@@ -439,6 +462,7 @@ def api_dashboard_data() -> Response:
         whipsaw_sec = float(idx_st.get("whipsaw_sec") or 300.0)
 
         # Real hold status from engine state
+        action = "NO_TRADE"
         if confirmed_signal:
             decision = confirmed_signal
             hold_status = f"CONFIRMED ({int(whipsaw_sec)}s)"
@@ -450,8 +474,8 @@ def api_dashboard_data() -> Response:
         else:
             decision = "Neutral"
             hold_status = "-"
-            if not idx_st.get("current_position"):
-                action = "NO_TRADE"
+            if idx_st.get("current_position") or idx_st.get("path1_position") or idx_st.get("path2_position"):
+                action = "EXIT 1/2"
 
         indices_out.append({
             "key": ukey,
@@ -1081,7 +1105,8 @@ def api_strategy_baseline_proof_csv() -> Response:
 
 @app.get("/api/strategy/momentum-logs")
 def api_strategy_momentum_logs() -> Response:
-    limit = request.args.get("limit", default=100000, type=int)
+    raw_limit = request.args.get("limit", default=500, type=int)
+    limit = max(1, min(int(raw_limit or 500), 500))  # Cap UI payload strictly to 500 rows to prevent DOM hang
     date_param = request.args.get("date", default=None, type=str)
     index_param = request.args.get("index", default=None, type=str)
 
@@ -1092,7 +1117,12 @@ def api_strategy_momentum_logs() -> Response:
     else:
         target_date = date_param.strip()
 
-    logs = database.get_momentum_logs(date=target_date, underlying_key=index_param, limit=limit)
+    fetch_limit = min(limit * 4, 2000) if (not index_param or index_param.upper() == "ALL") else limit
+    logs = database.get_momentum_logs(date=target_date, underlying_key=index_param, limit=fetch_limit)
+    if not index_param or index_param.upper() == "ALL":
+        idx_keys = set(getattr(strategy_engine, "index_underlyings", {}).keys())
+        if idx_keys:
+            logs = [r for r in logs if r.get("underlying_key") in idx_keys][:limit]
     if not logs and (target_date == datetime.now(IST).strftime("%Y-%m-%d") or not target_date):
         mem_logs = getattr(strategy_engine, "momentum_history", [])
         today_s = datetime.now(IST).strftime("%Y-%m-%d")
@@ -1152,7 +1182,11 @@ def api_strategy_momentum_export_csv() -> Response:
     else:
         target_date = date_param.strip()
 
-    logs = database.get_momentum_logs(date=target_date, underlying_key=index_param, limit=100000)
+    logs = database.get_momentum_logs(date=target_date, underlying_key=index_param, limit=200000)
+    if not index_param or index_param.upper() == "ALL":
+        idx_keys = set(getattr(strategy_engine, "index_underlyings", {}).keys())
+        if idx_keys:
+            logs = [r for r in logs if r.get("underlying_key") in idx_keys]
     if not logs and (target_date == datetime.now(IST).strftime("%Y-%m-%d") or not target_date):
         mem_logs = getattr(strategy_engine, "momentum_history", [])
         today_s = datetime.now(IST).strftime("%Y-%m-%d")
@@ -1415,6 +1449,25 @@ def api_database_prune() -> Response:
     res = database.prune_old_ticks(days_to_keep=days, run_vacuum=run_vac)
     return jsonify({"success": True, "stats": res})
 
+@app.post("/api/system/shutdown")
+def api_system_shutdown() -> Response:
+    """Gracefully stops feeds, flushes SQLite queues, exports today's indices CSV if needed, and stops the bot."""
+    LOGGER.info("Graceful shutdown requested via Dashboard Stop Bot button.")
+
+    def _delayed_exit() -> None:
+        time.sleep(0.35)
+        try:
+            if hasattr(strategy_engine, "export_indices_momentum_csv") and not getattr(strategy_engine, "_momentum_csv_exported_today", False):
+                strategy_engine.export_indices_momentum_csv()
+                strategy_engine._momentum_csv_exported_today = True
+        except Exception:
+            pass
+        shutdown()
+        os._exit(0)
+
+    threading.Thread(target=_delayed_exit, name="ui-graceful-shutdown", daemon=True).start()
+    return jsonify({"success": True, "message": "Shutting down feeds and flushing SQLite cleanly..."})
+
 @app.get("/api/stream")
 def api_stream() -> Response:
     subscriber: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=500)
@@ -1432,9 +1485,9 @@ def api_stream() -> Response:
             }
             yield f"data: {json.dumps(initial_event)}\n\n"
 
-            while True:
+            while not shutdown_event.is_set():
                 try:
-                    event = subscriber.get(timeout=15)
+                    event = subscriber.get(timeout=5)
                     yield f"data: {json.dumps(event, default=str)}\n\n"
                 except queue.Empty:
                     yield ": keep-alive\n\n"
@@ -1453,10 +1506,23 @@ def api_stream() -> Response:
     )
 
 def shutdown() -> None:
+    global _shutdown_done
+    with _shutdown_lock:
+        if _shutdown_done:
+            return
+        _shutdown_done = True
+
+    shutdown_event.set()
     try:
         feed.stop()
-    finally:
+    except Exception:
+        pass
+    # Give background housekeeping/schedule loops a moment to observe shutdown_event
+    time.sleep(0.25)
+    try:
         database.close()
+    except Exception:
+        pass
 
 atexit.register(shutdown)
 

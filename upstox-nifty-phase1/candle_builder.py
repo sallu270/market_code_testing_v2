@@ -134,7 +134,7 @@ class OneMinuteCandleBuilder:
                 current["tick_count"] = int(current["tick_count"]) + 1
                 current["updated_at_ms"] = now_ms
 
-            self.database.upsert_candle(current)
+            self.database.enqueue_candle(current)
             self._publish(current)
             return dict(current)
 

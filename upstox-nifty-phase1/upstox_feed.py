@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import random
 import threading
 import time
@@ -47,6 +48,8 @@ class UpstoxFeed:
             else set(self.settings.instrument_keys)
         )
         self._thread: threading.Thread | None = None
+        self._worker_thread: threading.Thread | None = None
+        self._msg_queue: queue.Queue[tuple[Any, int]] = queue.Queue(maxsize=20000)
         self._streamer: Any = None
         self._connected = False
         self._open_event = threading.Event()
@@ -70,6 +73,13 @@ class UpstoxFeed:
             return
 
         self._stop_event.clear()
+        if not (self._worker_thread and self._worker_thread.is_alive()):
+            self._worker_thread = threading.Thread(
+                target=self._msg_worker_loop,
+                name=f"upstox-{self.name}-worker",
+                daemon=True,
+            )
+            self._worker_thread.start()
         self._thread = threading.Thread(
             target=self._run_forever,
             name=f"upstox-{self.name}",
@@ -264,13 +274,38 @@ class UpstoxFeed:
         )
 
     def _on_message(self, message: Any, *args: Any) -> None:
+        received_timestamp_ms = int(time.time() * 1000)
+        if self._worker_thread and self._worker_thread.is_alive():
+            try:
+                self._msg_queue.put_nowait((message, received_timestamp_ms))
+                return
+            except queue.Full:
+                self._emit_status(
+                    "message_error",
+                    f"[{self.name}] Feed message queue full; dropping oldest backlog.",
+                )
+                try:
+                    self._msg_queue.get_nowait()
+                    self._msg_queue.put_nowait((message, received_timestamp_ms))
+                except Exception:
+                    pass
+                return
+        self._process_raw_message(message, received_timestamp_ms)
+
+    def _msg_worker_loop(self) -> None:
+        """Processes raw WebSocket messages off the socket receive thread so heartbeats never stall."""
+        while not self._stop_event.is_set():
+            try:
+                message, received_timestamp_ms = self._msg_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            self._process_raw_message(message, received_timestamp_ms)
+
+    def _process_raw_message(self, message: Any, received_timestamp_ms: int) -> None:
         try:
             payload = self._normalise_payload(message)
-            received_timestamp_ms = int(time.time() * 1000)
-
             for tick in self._extract_ticks(payload, received_timestamp_ms):
                 self.on_tick(tick)
-
         except Exception as exc:
             self._emit_status(
                 "message_error",
