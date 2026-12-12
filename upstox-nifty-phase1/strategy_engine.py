@@ -668,14 +668,21 @@ class GapEntryStrategyEngine:
         # 3. Legacy locked keys
         idx_keys.extend(self.locked_keys or self.planned_keys or [])
 
-        # 4. Open position contracts (for live Trade Book P&L only — strictly EXCLUDED from Sum Signal basket)
+        # 4. Open position contracts (for live Trade Book P&L & SL tracking — excluded from Sum Signal basket)
         today_str = datetime.now(IST).strftime("%Y-%m-%d")
         if hasattr(self, "database") and self.database:
             try:
-                open_trades = self.database.get_strategy_trades(limit=50, trade_date=today_str)
+                open_trades = self.database.get_strategy_trades(limit=5000, trade_date=today_str)
                 for ot in open_trades:
                     if ot.get("status") == "OPEN" and ot.get("instrument_key"):
-                        idx_keys.append(ot["instrument_key"])
+                        ot_ik = ot["instrument_key"]
+                        ot_ukey = ot.get("underlying_key")
+                        if ot_ukey:
+                            self._key_to_underlying[ot_ik] = ot_ukey
+                        if ot_ukey in self.stock_underlyings:
+                            stk_keys.append(ot_ik)
+                        else:
+                            idx_keys.append(ot_ik)
             except Exception:
                 pass
 
@@ -941,14 +948,12 @@ class GapEntryStrategyEngine:
                     st["baseline_prices"][k] = ltp_p
 
         self._recompute_unified_baseline_sums(st)
+        ce_b = float(st.get("ce_baseline_sum") or 0.0)
+        pe_b = float(st.get("pe_baseline_sum") or 0.0)
         st["snapshot_taken"] = True
-        st["baseline_locked"] = True
+        st["baseline_locked"] = (ce_b > 0.0 and pe_b > 0.0)
         st["state"] = "ARMED"
-        if self.database and st["ce_baseline_sum"] > 0 and st["pe_baseline_sum"] > 0:
-            try:
-                self.database.save_baseline_snapshot(today_s, sym, st["ce_baseline_sum"], st["pe_baseline_sum"], st["baseline_prices"])
-            except Exception:
-                pass
+        self._persist_baseline_snapshot(sym, st)
 
     def snapshot_all_stocks(self) -> None:
         with self._lock:
@@ -995,6 +1000,24 @@ class GapEntryStrategyEngine:
         state_obj["ce_baseline_sum"] = round(ce_sum, 2)
         state_obj["pe_baseline_sum"] = round(pe_sum, 2)
 
+    def _persist_baseline_snapshot(self, underlying_key: str, state_obj: dict[str, Any]) -> None:
+        """Persists unified 09:15 baseline to DB whenever non-zero CE+PE sums exist or backfill grows baseline_prices."""
+        ce_sum = float(state_obj.get("ce_baseline_sum") or 0.0)
+        pe_sum = float(state_obj.get("pe_baseline_sum") or 0.0)
+        b_prices = state_obj.get("baseline_prices") or {}
+        if ce_sum <= 0.0 or pe_sum <= 0.0 or not b_prices:
+            return
+        cur_count = len(b_prices)
+        if state_obj.get("_baseline_db_saved_count") == cur_count:
+            return
+        if hasattr(self, "database") and self.database:
+            try:
+                today_s = datetime.now(IST).strftime("%Y-%m-%d")
+                self.database.save_baseline_snapshot(today_s, underlying_key, ce_sum, pe_sum, b_prices)
+                state_obj["_baseline_db_saved_count"] = cur_count
+            except Exception as ex:
+                LOGGER.error("Failed to save baseline snapshot to DB for %s: %s", underlying_key, ex)
+
     def _init_csv(self) -> None:
         try:
             if not self.csv_path.exists():
@@ -1015,7 +1038,7 @@ class GapEntryStrategyEngine:
     def _resume_open_position(self) -> None:
         try:
             today_str = datetime.now(IST).strftime("%Y-%m-%d")
-            trades = self.database.get_strategy_trades(limit=50)
+            trades = self.database.get_strategy_trades(limit=5000)
             if trades:
                 self._trade_counter = len(trades) + 1
                 today_trades = [t for t in trades if t.get("trade_date") == today_str]
@@ -1069,13 +1092,17 @@ class GapEntryStrategyEngine:
                         self.current_position = t
                         self.state = "HOLDING"
 
-                    # Auto-subscribe open trade contract key to feed for live Trade Book PnL tracking
+                    # Register key lookup & auto-subscribe open trade contract to correct socket feed
                     ik = t.get("instrument_key")
-                    if ik and hasattr(self, "market_data_feed") and self.market_data_feed and hasattr(self.market_data_feed, "subscribe"):
-                        try:
-                            self.market_data_feed.subscribe([ik], target="indices")
-                        except Exception:
-                            pass
+                    if ik:
+                        self._key_to_underlying[ik] = u_key
+                        active_feed = getattr(self, "feed", None) or getattr(self, "market_data_feed", None)
+                        if active_feed and hasattr(active_feed, "subscribe"):
+                            try:
+                                target_sock = "stocks" if u_key in self.stock_underlyings else "indices"
+                                active_feed.subscribe([ik], target=target_sock)
+                            except Exception:
+                                pass
 
                     LOGGER.info("Resumed open paper position for %s: %s", u_key, t["trade_id"])
         except Exception as exc:
@@ -1577,13 +1604,8 @@ class GapEntryStrategyEngine:
                 self._recompute_unified_baseline_sums(idx_state)
                 ce_base_sum = float(idx_state.get("ce_baseline_sum") or 0.0)
                 pe_base_sum = float(idx_state.get("pe_baseline_sum") or 0.0)
-                idx_state["baseline_locked"] = True
-
-                if hasattr(self, "database") and self.database and ce_base_sum > 0 and pe_base_sum > 0:
-                    try:
-                        self.database.save_baseline_snapshot(today_s, ukey, ce_base_sum, pe_base_sum, idx_state["baseline_prices"])
-                    except Exception as ex:
-                        LOGGER.error("Failed to save baseline snapshot to DB: %s", ex)
+                idx_state["baseline_locked"] = (ce_base_sum > 0.0 and pe_base_sum > 0.0)
+                self._persist_baseline_snapshot(ukey, idx_state)
 
                 LOGGER.info(
                     "UNIFIED 09:15 BASELINE LOCKED for %s: CE Sum = ₹%.2f, PE Sum = ₹%.2f (%d/%d strikes populated).",
@@ -1637,6 +1659,33 @@ class GapEntryStrategyEngine:
         return None, False
 
     @staticmethod
+    def _safe_entry_quote(ask: float, ltp: float) -> float:
+        """Stale-Ask Guard: reject abnormal/pre-open ask (< 90% of live LTP) and fall back to LTP."""
+        if ask > 0.0 and (ltp <= 0.0 or ask >= ltp * 0.90):
+            return ask
+        if ltp > 0.0:
+            return ltp
+        return ask if ask > 0.0 else 0.0
+
+    @staticmethod
+    def _safe_exit_quote(bid: float, ltp: float) -> float:
+        """Stale-Bid Guard: reject abnormal/empty-book bid (< 90% of live LTP) and fall back to LTP."""
+        if bid > 0.0 and (ltp <= 0.0 or bid >= ltp * 0.90):
+            return bid
+        if ltp > 0.0:
+            return ltp
+        return bid if bid > 0.0 else 0.0
+
+    def _has_acceptable_spread(self, c: dict[str, Any]) -> bool:
+        """Reject wide-spread / illiquid contracts when both live bid and ask are quoted."""
+        bid = float(c.get("bid_price") or 0.0)
+        ask = float(c.get("ask_price") or 0.0)
+        if bid > 0.0 and ask > 0.0 and ask >= bid:
+            spread_pct = (ask - bid) / ask * 100.0
+            return spread_pct <= self.max_spread_pct
+        return True
+
+    @staticmethod
     def _effective_option_price(
         c: dict[str, Any],
         is_stock: bool = False,
@@ -1667,6 +1716,7 @@ class GapEntryStrategyEngine:
         force: bool = False,
         require_consecutive: bool = False,
         allow_stock_entry: bool = True,
+        allow_stock_reversal_entry: bool = True,
     ) -> dict[str, Any] | None:
         """
         Calculates the real-time Sum Signal for any Index or NIFTY-50 Stock:
@@ -1725,6 +1775,7 @@ class GapEntryStrategyEngine:
                             if valid_p and eff_p > 0.0:
                                 b_prices[k] = eff_p
                                 idx_state.setdefault("baseline_prices", {})[k] = eff_p
+                has_per_strike_base = bool(idx_state.get("baseline_prices"))
 
             # Compute live sums strictly matching valid per-strike baseline items (single source of truth)
             ce_curr_sum = 0.0
@@ -1804,14 +1855,13 @@ class GapEntryStrategyEngine:
                 if new_bp:
                     idx_state["baseline_prices"] = new_bp
                     self._recompute_unified_baseline_sums(idx_state)
-                    idx_state["baseline_locked"] = True
                     ce_base = float(idx_state["ce_baseline_sum"])
                     pe_base = float(idx_state["pe_baseline_sum"])
-                    if hasattr(self, "database") and self.database and ce_base > 0 and pe_base > 0:
-                        try:
-                            self.database.save_baseline_snapshot(datetime.now(IST).strftime("%Y-%m-%d"), underlying_key, ce_base, pe_base, new_bp)
-                        except Exception:
-                            pass
+                    idx_state["baseline_locked"] = (ce_base > 0.0 and pe_base > 0.0)
+                    self._persist_baseline_snapshot(underlying_key, idx_state)
+            elif has_per_strike_base and ce_base > 0.0 and pe_base > 0.0:
+                idx_state["baseline_locked"] = True
+                self._persist_baseline_snapshot(underlying_key, idx_state)
 
             ce_pct = round(((ce_curr_sum - ce_base) / ce_base) * 100.0, 2) if ce_base > 0 else 0.0
             pe_pct = round(((pe_curr_sum - pe_base) / pe_base) * 100.0, 2) if pe_base > 0 else 0.0
@@ -1833,6 +1883,7 @@ class GapEntryStrategyEngine:
 
             # Per-symbol continuous whipsaw hold timer (300s default)
             whipsaw_sec = float(idx_state.get("whipsaw_sec") or getattr(self, "whipsaw_sec", 300.0))
+            cooldown_until = float(idx_state.get("cooldown_until") or 0.0)
             if raw_signal == "Neutral":
                 idx_state["candidate_signal"] = None
                 idx_state["candidate_start_time"] = None
@@ -1844,7 +1895,7 @@ class GapEntryStrategyEngine:
                     start_t = idx_state.get("candidate_start_time") or now_ts
                     elapsed = round(now_ts - start_t, 1)
                     idx_state["hold_elapsed_sec"] = elapsed
-                    if elapsed >= whipsaw_sec:
+                    if elapsed >= whipsaw_sec and now_ts >= cooldown_until:
                         idx_state["confirmed_signal"] = raw_signal
                         if not idx_state.get("_alert_confirmed_sent"):
                             idx_state["_alert_confirmed_sent"] = True
@@ -1958,13 +2009,23 @@ class GapEntryStrategyEngine:
             if target_pos:
                 pos = target_pos
                 if "CE" in pos.get("side", "") and confirmed == "PE Buy":
-                    LOGGER.info("CONFIRMED REVERSAL to PE Buy for %s. Closing CE position at live bid.", underlying_key)
-                    self._exit_single_trade(pos, "SIGNAL_REVERSAL_PE", underlying_key)
-                    return self._enter_sum_signal_trade(underlying_key=underlying_key, side="PE")
+                    _, rev_entry = self._handle_sum_signal_reversal(
+                        pos=pos,
+                        underlying_key=underlying_key,
+                        is_stock=is_stock,
+                        new_side="PE",
+                        allow_stock_reversal_entry=allow_stock_reversal_entry,
+                    )
+                    return rev_entry
                 elif "PE" in pos.get("side", "") and confirmed == "CE Buy":
-                    LOGGER.info("CONFIRMED REVERSAL to CE Buy for %s. Closing PE position at live bid.", underlying_key)
-                    self._exit_single_trade(pos, "SIGNAL_REVERSAL_CE", underlying_key)
-                    return self._enter_sum_signal_trade(underlying_key=underlying_key, side="CE")
+                    _, rev_entry = self._handle_sum_signal_reversal(
+                        pos=pos,
+                        underlying_key=underlying_key,
+                        is_stock=is_stock,
+                        new_side="CE",
+                        allow_stock_reversal_entry=allow_stock_reversal_entry,
+                    )
+                    return rev_entry
                 return None
 
             # Fresh Entry Check
@@ -2054,36 +2115,89 @@ class GapEntryStrategyEngine:
         else:
             ordered = candidates
 
-        # Filter by premium bounds [min_entry_premium, max_entry_premium] & valid quotes
+        # Strictly ITM: respect max_entry_premium cap without skipping < Rs 50 ITM contracts
         for c in ordered:
+            if not self._has_acceptable_spread(c):
+                continue
             ask = float(c.get("ask_price") or 0.0)
             ltp = float(c.get("ltp") or 0.0)
-            prem = ask if ask > 0 else ltp
+            prem = self._safe_entry_quote(ask, ltp)
             if prem <= 0:
                 continue
-            if min_prem <= prem <= max_prem:
+            if prem <= max_prem:
                 return c
 
-        # Fallback: closest positive-price candidate if all outside [50, 2500]; never return unquoted 0.00
-        pos_cands = [c for c in ordered if (float(c.get("ask_price") or 0.0) > 0 or float(c.get("ltp") or 0.0) > 0)]
+        # Fallback: closest positive-price ITM candidate with acceptable spread
+        pos_cands = [
+            c for c in ordered
+            if self._has_acceptable_spread(c)
+            and (float(c.get("ask_price") or 0.0) > 0 or float(c.get("ltp") or 0.0) > 0)
+        ]
         return pos_cands[0] if pos_cands else None
 
+    def _is_stock_in_top_list(self, symbol: str, side: str) -> bool:
+        """Checks whether a stock is currently ranked in Top-N Bullish (CE) or Top-N Bearish (PE)."""
+        top_list = getattr(self, "_top_bullish" if side == "CE" else "_top_bearish", []) or []
+        return any(r.get("symbol") == symbol for r in top_list)
+
+    def _handle_sum_signal_reversal(
+        self,
+        pos: dict[str, Any],
+        underlying_key: str,
+        is_stock: bool,
+        new_side: str,
+        allow_stock_reversal_entry: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Exits opposing Strategy 2 trade on reversal, and opens opposite ITM leg only if allowed."""
+        reason = f"SIGNAL_REVERSAL_{new_side}"
+        LOGGER.info("CONFIRMED REVERSAL to %s Buy for %s. Closing opposing position at live bid.", new_side, underlying_key)
+        exited_trade = self._exit_single_trade(pos, reason, underlying_key)
+
+        now_time_hms = self.exchange_now_dt().strftime("%H:%M:%S")
+        if self.re_eval_min_interval_sec > 0 and now_time_hms >= self.entry_end_time:
+            LOGGER.info("Reversal exit completed for %s; skipping new %s entry past cutoff %s.", underlying_key, new_side, self.entry_end_time)
+            return exited_trade, None
+
+        if is_stock:
+            if not allow_stock_reversal_entry:
+                # Re-entry will occur immediately in evaluate_all_stocks_ranking if stock ranks in Top-N
+                return exited_trade, None
+            if not self._is_stock_in_top_list(underlying_key, new_side):
+                LOGGER.info("Stock %s exited on reversal %s; skipping opposite entry (outside Top-%d %s).", underlying_key, new_side, self.max_bullish_stocks if new_side == "CE" else self.max_bearish_stocks, new_side)
+                return exited_trade, None
+
+        new_trade = self._enter_sum_signal_trade(underlying_key=underlying_key, side=new_side)
+        return exited_trade, new_trade
+
     def _enter_sum_signal_trade(self, underlying_key: str, side: str) -> dict[str, Any] | None:
-        """Executes a market entry on confirmed Sum Signal for an Index or Ranked Stock."""
+        """Executes a market entry on confirmed Sum Signal strictly on an ITM strike (no ATM/OTM fallback)."""
         idx_st, is_stock = self._get_underlying_state(underlying_key)
         if not idx_st:
             return None
+        cooldown_until = float(idx_st.get("cooldown_until") or 0.0)
+        if cooldown_until > 0.0 and time.time() < cooldown_until:
+            return None
 
-        winner = self._select_itm_strike(underlying_key, side, spot=idx_st.get("spot_price"))
-        if not winner:
+        spot_val = float(idx_st.get("spot_price") or 0.0)
+        winner = self._select_itm_strike(underlying_key, side, spot=spot_val)
+        if not winner and spot_val <= 0.0:
             winner = self._select_atm_strike(side, underlying_key=underlying_key)
         if not winner:
-            LOGGER.warning("No candidate strike found for %s %s trade", underlying_key, side)
+            LOGGER.warning("No valid ITM candidate strike found for %s %s trade", underlying_key, side)
+            return None
+
+        if not self._has_acceptable_spread(winner):
+            w_bid = float(winner.get("bid_price") or 0.0)
+            w_ask = float(winner.get("ask_price") or 0.0)
+            LOGGER.warning(
+                "ORDER REJECTED: Wide bid-ask spread for %s (%s): bid=%.2f ask=%.2f (max %.1f%%)",
+                winner.get("trading_symbol"), winner.get("instrument_key"), w_bid, w_ask, self.max_spread_pct,
+            )
             return None
 
         ask = float(winner.get("ask_price") or 0.0)
         ltp = float(winner.get("ltp") or 0.0)
-        ref_price = ask if ask > 0 else (ltp if ltp > 0 else 0.0)
+        ref_price = self._safe_entry_quote(ask, ltp)
         if ref_price <= 0.0:
             LOGGER.warning("ORDER REJECTED: No live quotes for %s (%s)", winner.get("trading_symbol"), winner.get("instrument_key"))
             return None
@@ -2258,8 +2372,8 @@ class GapEntryStrategyEngine:
             for sym, st in self.stock_underlyings.items():
                 if not st.get("enabled", True):
                     continue
-                # Evaluate signal metrics (reversal exits handled here; fresh entries wait for Top N filter)
-                self.evaluate_sum_signal(underlying_key=sym, allow_stock_entry=False)
+                # Evaluate signal metrics (reversal exits handled here; reversal & fresh entries wait for Top N filter)
+                self.evaluate_sum_signal(underlying_key=sym, allow_stock_entry=False, allow_stock_reversal_entry=False)
                 rankings.append({
                     "symbol": sym,
                     "key": st.get("key"),
@@ -2595,7 +2709,7 @@ class GapEntryStrategyEngine:
             if self.state == "HOLDING" and self.current_position:
                 if self.current_position.get("instrument_key") == inst_key:
                     e_bid = float(entry.get("bid_price") or 0.0) if entry else 0.0
-                    current_price = e_bid if e_bid > 0 else float(ltp or 0.0)
+                    current_price = self._safe_exit_quote(e_bid, float(ltp or 0.0))
                     if current_price > 0:
                         entry_price = float(self.current_position["entry_price"])
                         qty = int(self.current_position["lot_size"])
@@ -2640,7 +2754,7 @@ class GapEntryStrategyEngine:
             for p_type, pos in active_positions:
                 if pos.get("instrument_key") == inst_key and pos.get("status") == "OPEN":
                     e_bid = float(entry.get("bid_price") or 0.0) if entry else 0.0
-                    current_price = e_bid if e_bid > 0 else float(ltp or 0.0)
+                    current_price = self._safe_exit_quote(e_bid, float(ltp or 0.0))
                     if current_price > 0:
                         entry_price = float(pos["entry_price"])
                         qty = int(pos.get("total_qty") or pos.get("lot_size") or 1)
@@ -2678,16 +2792,24 @@ class GapEntryStrategyEngine:
                         if current_price >= tgt_p:
                             return self._exit_single_trade(pos, "TARGET_40PCT", idx_key)
 
-                        # Confirmed Signal Reversal Check (Strategy 2 only: opposite signal confirmed after 300s hold)
+                        # Confirmed Signal Reversal Check (Strategy 2 only)
                         if not is_path1:
                             confirmed_sig = idx_st.get("confirmed_signal")
                             if "CE" in pos.get("side", "") and confirmed_sig == "PE Buy":
-                                exited_trade = self._exit_single_trade(pos, "SIGNAL_REVERSAL_PE", idx_key)
-                                self._enter_sum_signal_trade(underlying_key=idx_key, side="PE")
+                                exited_trade, _ = self._handle_sum_signal_reversal(
+                                    pos=pos,
+                                    underlying_key=idx_key,
+                                    is_stock=is_stock,
+                                    new_side="PE",
+                                )
                                 return exited_trade
                             elif "PE" in pos.get("side", "") and confirmed_sig == "CE Buy":
-                                exited_trade = self._exit_single_trade(pos, "SIGNAL_REVERSAL_CE", idx_key)
-                                self._enter_sum_signal_trade(underlying_key=idx_key, side="CE")
+                                exited_trade, _ = self._handle_sum_signal_reversal(
+                                    pos=pos,
+                                    underlying_key=idx_key,
+                                    is_stock=is_stock,
+                                    new_side="CE",
+                                )
                                 return exited_trade
 
             # Stocks only run Strategy 2 (evaluated in 1s ranking loop + above exit monitoring)
@@ -2702,12 +2824,7 @@ class GapEntryStrategyEngine:
                 if trade and isinstance(trade, dict) and trade.get("status") == "OPEN":
                     return trade
 
-            # Check daily trade limits, loss limit and cutoff 14:45 for Strategy 1
-            max_t = idx_st.get("max_trades_per_day", self.max_trades_per_day)
-            if idx_st.get("today_trades_count", 0) >= max_t:
-                return None
-            if idx_st.get("realized_pnl", 0.0) <= -idx_st.get("daily_loss_limit_inr", self.daily_loss_limit_inr):
-                return None
+            # Check cutoff 14:45 for Strategy 1 (unlimited trades, no daily loss / max trades limit)
             if self.re_eval_min_interval_sec > 0 and now_time_hms >= self.entry_end_time:
                 return None
 
@@ -2847,13 +2964,7 @@ class GapEntryStrategyEngine:
             ask = float(winner.get("ask_price") or 0.0)
             ltp = float(winner.get("ltp") or 0.0)
             # Stale-Ask Guard: on opening millisecond packets Upstox depth can lag behind live ltp
-            # (e.g., ask=174.0 while live open trade ltp=240.30). Reject stale ask < 90% of ltp.
-            if ask > 0 and (ltp <= 0 or ask >= ltp * 0.90):
-                ref_price = ask
-            elif ltp > 0:
-                ref_price = ltp
-            else:
-                ref_price = ask if ask > 0 else 0.0
+            ref_price = self._safe_entry_quote(ask, ltp)
             if ref_price <= 0.0:
                 LOGGER.warning("ORDER REJECTED: No live quotes (ask=%.2f, ltp=%.2f) for %s (%s)", ask, ltp, winner.get("trading_symbol"), winner.get("instrument_key"))
                 return None
@@ -3005,6 +3116,19 @@ class GapEntryStrategyEngine:
     # Exit Management (Section 7 & 8: Paper Exit fills at live bid)
     # -------------------------------------------------------------------------
 
+    def _reset_strategy2_signal_cooldown(self, state_obj: dict[str, Any], reason: str) -> None:
+        """Resets Strategy 2 hold confirmation and starts a whipsaw-based cooldown after non-reversal exits."""
+        if reason == "SQUAREOFF_1515" or str(reason).startswith("SIGNAL_REVERSAL"):
+            return
+        whipsaw_sec = float(state_obj.get("whipsaw_sec") or getattr(self, "whipsaw_sec", 300.0))
+        cooldown_sec = max(10.0, whipsaw_sec)
+        state_obj["candidate_signal"] = None
+        state_obj["candidate_start_time"] = None
+        state_obj["hold_elapsed_sec"] = 0.0
+        state_obj["confirmed_signal"] = None
+        state_obj["_alert_confirmed_sent"] = False
+        state_obj["cooldown_until"] = time.time() + cooldown_sec
+
     def _exit_single_trade(self, pos: dict[str, Any], reason: str, underlying_key: str) -> dict[str, Any]:
         now_dt = datetime.now(IST)
         exit_time_str = now_dt.strftime("%H:%M:%S.%f")[:-3]
@@ -3014,11 +3138,10 @@ class GapEntryStrategyEngine:
         cached = self.hot_cache.get(inst_key)
         bid = float(cached.get("bid_price") or 0.0) if cached else 0.0
         ltp = float(cached.get("ltp") or 0.0) if cached else 0.0
+        safe_exit = self._safe_exit_quote(bid, ltp)
 
-        if bid > 0:
-            exit_price = bid
-        elif ltp > 0:
-            exit_price = ltp
+        if safe_exit > 0:
+            exit_price = safe_exit
         else:
             ref = float(cached.get("ref_ltp") or 0.0) if cached else 0.0
             exit_price = ref if ref > 0 else float(pos.get("entry_price") or 0.0)
@@ -3055,7 +3178,12 @@ class GapEntryStrategyEngine:
                 LOGGER.info("Index %s Strategy 1 trade exited. State remains ARMED for Strategy 2.", underlying_key)
             else:
                 idx_st["state"] = "ARMED"
-                LOGGER.info("Index %s Strategy 2 auto-rearmed after trade exit (trade #%d, unlimited re-entry active).", underlying_key, idx_st.get("path2_trades_count", 0))
+                self._reset_strategy2_signal_cooldown(idx_st, reason)
+                LOGGER.info(
+                    "Index %s Strategy 2 auto-rearmed after %s exit (trade #%d, cooldown=%.0fs).",
+                    underlying_key, reason, idx_st.get("path2_trades_count", 0),
+                    max(0.0, float(idx_st.get("cooldown_until") or 0.0) - time.time()),
+                )
 
             if underlying_key == NIFTY_KEY:
                 self.current_position = idx_st["current_position"]
@@ -3076,7 +3204,13 @@ class GapEntryStrategyEngine:
                 st["state"] = "CLOSED"
             else:
                 st["state"] = "ARMED"
-                LOGGER.info("Stock %s auto-rearmed after trade exit (trade #%d, immediate Top-3 re-entry active).", underlying_key, st.get("today_trades_count", 0))
+                if not is_p1:
+                    self._reset_strategy2_signal_cooldown(st, reason)
+                LOGGER.info(
+                    "Stock %s auto-rearmed after %s exit (trade #%d, cooldown=%.0fs).",
+                    underlying_key, reason, st.get("today_trades_count", 0),
+                    max(0.0, float(st.get("cooldown_until") or 0.0) - time.time()),
+                )
 
             # Only unsubscribe if this option key is NOT part of the active 22-strike basket
             basket_set = set(st.get("ce_basket_keys") or []) | set(st.get("pe_basket_keys") or [])
@@ -3163,16 +3297,36 @@ class GapEntryStrategyEngine:
         )
         return pos
 
+    def _close_underlying_positions(self, ukey: str, state_obj: dict[str, Any], reason: str) -> list[dict[str, Any]]:
+        """Closes all open Strategy 1 & Strategy 2 positions on an index or stock state object."""
+        closed: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for p_key in ("path1_position", "path2_position", "current_position"):
+            pos = state_obj.get(p_key)
+            if not pos or not isinstance(pos, dict) or pos.get("status") != "OPEN":
+                continue
+            tid = str(pos.get("trade_id") or id(pos))
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            res = self._exit_single_trade(pos, reason, ukey)
+            if res:
+                closed.append(res)
+        return closed
+
     def manual_exit_indices(self, reason: str = "MANUAL") -> list[dict[str, Any]]:
-        """Manual Exit for all open index positions (Nifty 50, Bank Nifty, Sensex)."""
+        """Manual Exit for all open index positions (both Strategy 1 and Strategy 2 across all indices)."""
         closed_positions: list[dict[str, Any]] = []
         with self._lock:
             for ukey, idx_st in list(self.index_underlyings.items()):
-                p = idx_st.get("current_position") or self.current_positions.get(ukey)
-                if p and p.get("status") == "OPEN":
-                    res = self._exit_single_trade(p, reason, ukey)
-                    if res:
-                        closed_positions.append(res)
+                closed_positions.extend(self._close_underlying_positions(ukey, idx_st, reason))
+                p_cur = self.current_positions.get(ukey)
+                if p_cur and p_cur.get("status") == "OPEN":
+                    tid = str(p_cur.get("trade_id") or id(p_cur))
+                    if not any(str(cp.get("trade_id") or id(cp)) == tid for cp in closed_positions):
+                        res = self._exit_single_trade(p_cur, reason, ukey)
+                        if res:
+                            closed_positions.append(res)
 
             if self.current_position and self.current_position.get("status") == "OPEN":
                 inst = self.current_position.get("instrument_key", "")
@@ -3185,7 +3339,7 @@ class GapEntryStrategyEngine:
             return closed_positions
 
     def manual_exit(self, reason: str = "MANUAL", underlying_key: str | None = None) -> dict[str, Any] | None:
-        """Manual Exit Now button: exits specified open position or all open positions across indices."""
+        """Manual Exit Now button: exits all open positions for the specified underlying or all indices."""
         with self._lock:
             u_clean = str(underlying_key).strip().upper() if underlying_key else ""
             if u_clean in ("INDICES", "INDEX", "ALL", "", "NONE"):
@@ -3193,9 +3347,12 @@ class GapEntryStrategyEngine:
                 return closed[0] if closed else None
 
             ukey = self.resolve_underlying_key(underlying_key)
+            state_obj = self.index_underlyings.get(ukey) or self.stock_underlyings.get(ukey)
+            if state_obj:
+                closed = self._close_underlying_positions(ukey, state_obj, reason)
+                if closed:
+                    return closed[0]
             pos = self.current_positions.get(ukey)
-            if not pos and ukey in self.index_underlyings:
-                pos = self.index_underlyings[ukey].get("current_position")
             if pos and pos.get("status") == "OPEN":
                 return self._exit_single_trade(pos, reason, ukey)
             return None
@@ -3204,19 +3361,16 @@ class GapEntryStrategyEngine:
         """15:15:00 EOD clock square-off across all active index positions."""
         with self._lock:
             for ukey, idx_st in self.index_underlyings.items():
-                for p_key in ("path1_position", "path2_position", "current_position"):
-                    pos = idx_st.get(p_key)
-                    if pos and isinstance(pos, dict) and pos.get("status") == "OPEN":
-                        self._exit_single_trade(pos, "SQUAREOFF_1515", ukey)
+                self._close_underlying_positions(ukey, idx_st, "SQUAREOFF_1515")
                 idx_st["state"] = "CLOSED"
 
     def emergency_stop(self) -> dict[str, Any]:
-        """Emergency stop: exits open position and disables further entries."""
+        """Emergency stop: exits all open index & stock positions and disables further entries."""
         with self._lock:
             self.enabled = False
             self.state = "HALTED"
-            if self.current_position:
-                self.manual_exit(reason="EMERGENCY_STOP")
+            self.manual_exit_indices(reason="EMERGENCY_STOP")
+            self.manual_exit_stocks(reason="EMERGENCY_STOP")
             LOGGER.warning("EMERGENCY STOP ACTIVATED: Bot halted.")
             return self.get_status()
 
@@ -3630,7 +3784,8 @@ class GapEntryStrategyEngine:
                     ltp_val = float(hc.get("ltp") or 0.0)
                     entry_p = float(pos.get("entry_price") or 0.0)
                     qty = int(pos.get("total_qty") or pos.get("lot_size") or 1)
-                    cur_p = bid if bid > 0 else (ltp_val if ltp_val > 0 else (ask if ask > 0 else entry_p))
+                    safe_exit = self._safe_exit_quote(bid, ltp_val)
+                    cur_p = safe_exit if safe_exit > 0 else (ask if ask > 0 else entry_p)
                     pts = round(cur_p - entry_p, 2)
                     net = round(pts * qty, 2)
                     p_copy = dict(pos)
