@@ -7,10 +7,11 @@ import json
 import logging
 import queue
 import signal
+import sqlite3
 import threading
 import time
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
@@ -121,6 +122,7 @@ def handle_tick(tick: dict[str, Any]) -> None:
         trade = strategy_engine.on_tick(tick)
         if trade:
             publish("strategy_trade", trade)
+            publish("strategy_update", {"today_trades": getattr(strategy_engine, "today_trades_count", 0)})
     except Exception:
         LOGGER.exception("Failed to store or aggregate a market tick.")
 
@@ -461,20 +463,34 @@ def api_dashboard_data() -> Response:
         hold_elapsed_sec = float(idx_st.get("hold_elapsed_sec") or 0.0)
         whipsaw_sec = float(idx_st.get("whipsaw_sec") or 300.0)
 
-        # Real hold status from engine state
+        # Real hold status from engine state (no signal/timer/CONFIRMED until full basket baseline + live sums ready)
+        has_open_pos = bool(idx_st.get("current_position") or idx_st.get("path1_position") or idx_st.get("path2_position"))
+        is_basket_ready = (
+            bool(idx_st.get("baseline_locked"))
+            and bool(idx_st.get("basket_complete", False))
+            and ce_baseline_sum > 0.0
+            and pe_baseline_sum > 0.0
+            and ce_current_sum > 0.0
+            and pe_current_sum > 0.0
+        )
         action = "NO_TRADE"
-        if confirmed_signal:
+        if not is_basket_ready:
+            decision = "Awaiting Baseline"
+            hold_status = "-"
+            if has_open_pos:
+                action = "EXIT 1/2"
+        elif confirmed_signal:
             decision = confirmed_signal
             hold_status = f"CONFIRMED ({int(whipsaw_sec)}s)"
-            action = "ENTER CE" if decision == "CE Buy" else "ENTER PE"
+            action = "EXIT 1/2" if has_open_pos else ("ENTER CE" if decision == "CE Buy" else "ENTER PE")
         elif raw_signal != "Neutral":
             decision = f"{raw_signal} (Holding)"
             hold_status = f"{int(hold_elapsed_sec)}s / {int(whipsaw_sec)}s"
-            action = "WAIT"
+            action = "EXIT 1/2" if has_open_pos else "WAIT"
         else:
             decision = "Neutral"
             hold_status = "-"
-            if idx_st.get("current_position") or idx_st.get("path1_position") or idx_st.get("path2_position"):
+            if has_open_pos:
                 action = "EXIT 1/2"
 
         indices_out.append({
@@ -487,6 +503,9 @@ def api_dashboard_data() -> Response:
             "pe_current_sum": pe_current_sum,
             "ce_baseline_sum": ce_baseline_sum,
             "pe_baseline_sum": pe_baseline_sum,
+            "baseline_locked": bool(idx_st.get("baseline_locked")),
+            "basket_complete": bool(idx_st.get("basket_complete", False)),
+            "has_position": has_open_pos,
             "ce_pct": ce_pct,
             "pe_pct": pe_pct,
             "score": score,
@@ -532,7 +551,7 @@ def api_dashboard_data() -> Response:
         "feed_connected": feed.connected if feed else False,
         "feed_instruments": len(feed.subscribed_keys) if feed else 0,
         "mode": getattr(strategy_engine, "mode", "paper"),
-        "baseline_time": "09:15:00",
+        "baseline_time": getattr(strategy_engine, "get_baseline_header_status", lambda: "09:15:00")(),
         "last_market_update": last_update_str,
         "today_trades": st.get("today_trades", 0),
         "today_net_pnl": st.get("today_net_pnl_inr", 0.0),
@@ -543,6 +562,7 @@ def api_dashboard_data() -> Response:
         "top_bearish": top_bearish,
         "recent_alerts": recent_alerts,
         "locked_091455": getattr(strategy_engine, "get_locked_091455", lambda: {})(),
+        "stocks_first_tick_proof": getattr(strategy_engine, "get_stock_first_tick_summary", lambda: [])(),
         "momentum_feed": getattr(strategy_engine, "get_momentum_history", lambda: [])(limit=50),
         "config": {
             "max_bullish_stocks": getattr(strategy_engine, "max_bullish_stocks", 5),
@@ -1053,23 +1073,17 @@ def api_strategy_alerts_export_csv() -> Response:
         },
     )
 
-@app.get("/api/strategy/baseline-proof.csv")
-def api_strategy_baseline_proof_csv() -> Response:
-    """Downloads the 09:16 Baseline Proof CSV showing 09:14:55 lock and 09:15:00 baseline per strike."""
-    include_stocks = request.args.get("include_stocks", default="1", type=str).strip() != "0"
-    rows = (
-        strategy_engine.get_baseline_proof_rows(include_stocks=include_stocks)
-        if hasattr(strategy_engine, "get_baseline_proof_rows")
-        else []
-    )
+def _build_proof_csv_response(rows: list[dict[str, Any]], filename_prefix: str) -> Response:
+    """Serializes pre-market lock, 09:15 first-tick (ms), spread %, and baseline sum proof rows to CSV."""
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow([
         "Underlying Key", "Symbol Name", "Spot Price", "ATM Strike", "Lot Size",
         "Instrument Key", "Trading Symbol", "Side", "Strike",
-        "09:14:55 Lock LTP", "09:14:55 Source", "09:15:00 Baseline LTP",
-        "Live LTP", "Live Mid Price", "% vs 09:15 Baseline",
-        "CE Basket 09:15 Sum", "PE Basket 09:15 Sum",
+        "09:14:55 Live Lock LTP", "09:14:55 Source",
+        "09:15 First Tick LTP", "09:15 First Tick (IST ms)", "First Tick Exch (ms)", "First Tick Status",
+        "Bid-Ask Spread %", "09:15:00 Baseline LTP", "Live LTP", "Live Mid Price",
+        "% vs 09:15 Baseline", "CE Basket 09:15 Sum", "PE Basket 09:15 Sum",
     ])
     for r in rows:
         writer.writerow([
@@ -1084,6 +1098,11 @@ def api_strategy_baseline_proof_csv() -> Response:
             f"{float(r.get('strike') or 0.0):.2f}",
             f"{float(r.get('locked_091455_ltp') or 0.0):.2f}",
             r.get("locked_091455_source", ""),
+            f"{float(r.get('first_tick_ltp') or 0.0):.2f}",
+            r.get("first_tick_time_ist", "-"),
+            int(r.get("first_tick_time_ms") or 0),
+            r.get("first_tick_status", "MISSING"),
+            f"{float(r.get('spread_pct') or 0.0):.2f}%",
             f"{float(r.get('baseline_091500_ltp') or 0.0):.2f}",
             f"{float(r.get('live_ltp') or 0.0):.2f}",
             f"{float(r.get('live_mid') or 0.0):.2f}",
@@ -1098,7 +1117,205 @@ def api_strategy_baseline_proof_csv() -> Response:
         csv_data,
         mimetype="text/csv",
         headers={
-            "Content-Disposition": f"attachment; filename=baseline_proof_0916_{today_str}.csv",
+            "Content-Disposition": f"attachment; filename={filename_prefix}_{today_str}.csv",
+            "Cache-Control": "no-cache, no-store",
+        },
+    )
+
+@app.get("/api/strategy/baseline-proof.csv")
+def api_strategy_baseline_proof_csv() -> Response:
+    """Downloads the 09:16 Baseline Proof CSV showing 09:14:55 lock, 09:15 first tick (ms) and baseline per strike."""
+    include_stocks = request.args.get("include_stocks", default="1", type=str).strip() != "0"
+    only_stocks = request.args.get("scope", default="all", type=str).strip().lower() == "stocks"
+    rows = (
+        strategy_engine.get_baseline_proof_rows(include_stocks=include_stocks, only_stocks=only_stocks)
+        if hasattr(strategy_engine, "get_baseline_proof_rows")
+        else []
+    )
+    return _build_proof_csv_response(rows, "stocks_proof_0916" if only_stocks else "baseline_proof_0916")
+
+@app.get("/api/strategy/stocks-proof.csv")
+def api_strategy_stocks_proof_csv() -> Response:
+    """Downloads dedicated CSV of all 50 NIFTY stocks' 09:14:55 live lock, 09:15 first-tick (ms) & spread %."""
+    rows = (
+        strategy_engine.get_baseline_proof_rows(include_stocks=True, only_stocks=True)
+        if hasattr(strategy_engine, "get_baseline_proof_rows")
+        else []
+    )
+    return _build_proof_csv_response(rows, "nifty50_stocks_first_tick_proof")
+
+@app.get("/api/strategy/stocks/<symbol>/breakdown")
+def api_strategy_stock_breakdown(symbol: str) -> Response:
+    """Returns per-strike 6 CE + 6 PE breakdown and summed totals for one NIFTY 50 stock."""
+    if not hasattr(strategy_engine, "get_stock_strike_breakdown"):
+        return jsonify({"error": "Not supported"}), 404
+    data = strategy_engine.get_stock_strike_breakdown(symbol)
+    if not data:
+        return jsonify({"error": f"Stock {symbol} not found"}), 404
+    return jsonify(data)
+
+@app.get("/api/raw-ticks/dates")
+def api_raw_ticks_dates() -> Response:
+    """Returns available trading dates in market_data.db using a separate read-only connection."""
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    dates: set[str] = {today_str}
+    ro_conn: sqlite3.Connection | None = None
+    try:
+        ro_conn = sqlite3.connect(f"file:{settings.db_path}?mode=ro", uri=True, timeout=5)
+        for q in (
+            "SELECT DISTINCT trade_date FROM strategy_trades WHERE trade_date IS NOT NULL AND trade_date != ''",
+            "SELECT DISTINCT date FROM baseline_snapshots WHERE date IS NOT NULL AND date != ''",
+        ):
+            for row in ro_conn.execute(q).fetchall():
+                if row and row[0]:
+                    dates.add(str(row[0]))
+    except Exception as exc:
+        LOGGER.debug("Raw ticks dates lookup warning: %s", exc)
+    finally:
+        if ro_conn is not None:
+            try:
+                ro_conn.close()
+            except Exception:
+                pass
+    sorted_dates = sorted(dates, reverse=True)
+    return jsonify({"dates": sorted_dates, "today": today_str})
+
+@app.get("/api/raw-ticks/export.csv")
+def api_raw_ticks_export_csv() -> Response:
+    """Streams raw SQLite ticks for the chosen date & window using a separate ?mode=ro connection (zero strategy impact)."""
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    date_param = (request.args.get("date", default="today", type=str) or "today").strip()
+    window_param = (request.args.get("window", default="full", type=str) or "full").strip().lower()
+    target_date = today_str if date_param.lower() == "today" else date_param
+
+    try:
+        day_dt = datetime.strptime(target_date, "%Y-%m-%d").replace(tzinfo=IST)
+    except ValueError:
+        return jsonify({"error": f"Invalid date format: {target_date}. Use YYYY-MM-DD."}), 400
+
+    if window_param == "0915_1s":
+        t0_ms = int(day_dt.replace(hour=9, minute=15, second=0, microsecond=0).timestamp() * 1000)
+        t1_ms = int(day_dt.replace(hour=9, minute=15, second=1, microsecond=0).timestamp() * 1000)
+        use_exch_filter = True
+    elif window_param == "0915_1m":
+        t0_ms = int(day_dt.replace(hour=9, minute=15, second=0, microsecond=0).timestamp() * 1000)
+        t1_ms = int(day_dt.replace(hour=9, minute=16, second=0, microsecond=0).timestamp() * 1000)
+        use_exch_filter = True
+    else:
+        window_param = "full"
+        t0_ms = int(day_dt.replace(hour=8, minute=45, second=0, microsecond=0).timestamp() * 1000)
+        if target_date == today_str:
+            t1_ms = int(datetime.now(IST).timestamp() * 1000)
+        else:
+            t1_ms = int(day_dt.replace(hour=15, minute=40, second=0, microsecond=0).timestamp() * 1000)
+        use_exch_filter = False
+
+    # Build quick read-only symbol map upfront without holding any locks during stream
+    sym_map: dict[str, str] = {
+        "NSE_INDEX|Nifty 50": "NIFTY 50",
+        "NSE_INDEX|Nifty Bank": "BANK NIFTY",
+        "BSE_INDEX|SENSEX": "SENSEX",
+    }
+    for s in NIFTY_50_STOCKS:
+        sym_map[s["key"]] = s["symbol"]
+    for k, c in list(getattr(strategy_engine, "contracts_by_key", {}).items()):
+        sym_map[k] = str(c.get("trading_symbol") or k)
+
+    fname = f"raw_ticks_{target_date}_{window_param}.csv"
+
+    @stream_with_context
+    def generate_csv():
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "Tick ID", "Instrument Key", "Symbol",
+            "Exchange Timestamp (IST ms)", "Received Timestamp (IST ms)",
+            "Exchange Timestamp ms", "Received Timestamp ms",
+            "LTP", "Last Qty", "Average Price", "Volume",
+            "Open Interest", "Bid Price", "Bid Qty", "Ask Price", "Ask Qty",
+        ])
+        yield buf.getvalue()
+
+        ro_conn: sqlite3.Connection | None = None
+        try:
+            ro_conn = sqlite3.connect(f"file:{settings.db_path}?mode=ro", uri=True, timeout=10)
+            max_db_row = ro_conn.execute("SELECT MAX(id) FROM ticks").fetchone()
+            db_max_id = int(max_db_row[0] or 0) if max_db_row and max_db_row[0] else 0
+            if db_max_id <= 0:
+                return
+
+            probe_t0 = t0_ms - 300_000
+            probe_t1 = t1_ms + 300_000
+            r_rng = ro_conn.execute(
+                "SELECT MIN(id), MAX(id) FROM ticks WHERE instrument_key = 'NSE_INDEX|Nifty 50' AND exchange_timestamp_ms BETWEEN ? AND ?",
+                (probe_t0, probe_t1),
+            ).fetchone()
+
+            if r_rng and r_rng[0]:
+                start_id = max(1, int(r_rng[0]) - 10000)
+                if target_date == today_str and window_param == "full":
+                    end_id = db_max_id
+                else:
+                    end_id = min(db_max_id, int(r_rng[1]) + 15000)
+            else:
+                # Fallback to broad day probe if window had no Nifty spot ticks
+                day_t0 = int(day_dt.replace(hour=8, minute=45, second=0, microsecond=0).timestamp() * 1000)
+                day_t1 = int(day_dt.replace(hour=15, minute=40, second=0, microsecond=0).timestamp() * 1000)
+                r_day = ro_conn.execute(
+                    "SELECT MIN(id), MAX(id) FROM ticks WHERE instrument_key = 'NSE_INDEX|Nifty 50' AND exchange_timestamp_ms BETWEEN ? AND ?",
+                    (day_t0, day_t1),
+                ).fetchone()
+                if r_day and r_day[0]:
+                    start_id = max(1, int(r_day[0]) - 10000)
+                    end_id = db_max_id if (target_date == today_str and window_param == "full") else min(db_max_id, int(r_day[1]) + 15000)
+                else:
+                    return
+
+            chunk_size = 5000
+            ts_col = "exchange_timestamp_ms" if use_exch_filter else "received_timestamp_ms"
+            sql = (
+                f"SELECT id, instrument_key, exchange_timestamp_ms, received_timestamp_ms, "
+                f"ltp, last_quantity, average_price, volume, open_interest, "
+                f"bid_price, bid_quantity, ask_price, ask_quantity "
+                f"FROM ticks WHERE id >= ? AND id <= ? AND {ts_col} BETWEEN ? AND ? ORDER BY id ASC"
+            )
+
+            cur_id = start_id
+            while cur_id <= end_id:
+                hi_id = min(end_id, cur_id + chunk_size - 1)
+                rows = ro_conn.execute(sql, (cur_id, hi_id, t0_ms, t1_ms)).fetchall()
+                if rows:
+                    buf = io.StringIO()
+                    writer = csv.writer(buf)
+                    for r in rows:
+                        ex_ms = int(r[2] or 0)
+                        rc_ms = int(r[3] or 0)
+                        ex_ist = datetime.fromtimestamp(ex_ms / 1000.0, IST).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if ex_ms > 0 else "-"
+                        rc_ist = datetime.fromtimestamp(rc_ms / 1000.0, IST).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if rc_ms > 0 else "-"
+                        ik = str(r[1] or "")
+                        writer.writerow([
+                            r[0], ik, sym_map.get(ik, ik), ex_ist, rc_ist, ex_ms, rc_ms,
+                            r[4], r[5] if r[5] is not None else "", r[6] if r[6] is not None else "",
+                            r[7] if r[7] is not None else "", r[8] if r[8] is not None else "",
+                            r[9] if r[9] is not None else "", r[10] if r[10] is not None else "",
+                            r[11] if r[11] is not None else "", r[12] if r[12] is not None else "",
+                        ])
+                    yield buf.getvalue()
+                cur_id = hi_id + 1
+        except Exception as exc:
+            LOGGER.warning("Raw ticks CSV stream error: %s", exc)
+        finally:
+            if ro_conn is not None:
+                try:
+                    ro_conn.close()
+                except Exception:
+                    pass
+
+    return Response(
+        generate_csv(),
+        mimetype="text/csv",
+        headers={
+            "Content-Disposition": f"attachment; filename={fname}",
             "Cache-Control": "no-cache, no-store",
         },
     )

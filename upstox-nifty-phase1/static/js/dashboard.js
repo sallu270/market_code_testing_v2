@@ -107,7 +107,7 @@
     const act = (idx.action || '').toUpperCase();
     const dec = (idx.decision || '').toUpperCase();
 
-    if (act.includes('EXIT') || idx.current_position || (idx.hold && idx.hold !== '-' && idx.hold !== '')) {
+    if (act.includes('EXIT') || idx.has_position || idx.current_position) {
       return `<button class="btn-table-action act-exit-half" data-action="exit" data-key="${key}" title="Exit open position">EXIT 1/2</button>`;
     }
     if (act.includes('ENTER CE') || dec.includes('CE BUY')) {
@@ -130,31 +130,45 @@
     let html = '';
     indices.forEach(idx => {
       const name = idx.name || idx.key || 'INDEX';
-      const spot = idx.spot_price ? Number(idx.spot_price).toFixed(2) : '-';
+      const hasSpot = Number(idx.spot_price || 0) > 0;
+      const spot = hasSpot ? Number(idx.spot_price).toFixed(2) : 'NO DATA';
       const atm = idx.atm_strike ? Number(idx.atm_strike) : '-';
       const changePct = idx.net_change_pct || 0.0;
-      const spotCls = changePct >= 0 ? 'text-green' : 'text-red';
+      const spotCls = !hasSpot ? 'text-red text-xs font-mono' : (changePct >= 0 ? 'text-green' : 'text-red');
       const changeSign = changePct >= 0 ? '+' : '';
 
-      const ceBase = idx.ce_baseline_sum ? Number(idx.ce_baseline_sum).toFixed(2) : '-';
-      const ceCurr = idx.ce_current_sum ? Number(idx.ce_current_sum).toFixed(2) : '-';
-      const cePct = idx.ce_pct !== undefined ? idx.ce_pct : 0.0;
+      const ceBaseVal = Number(idx.ce_baseline_sum || 0);
+      const ceCurrVal = Number(idx.ce_current_sum || 0);
+      const peBaseVal = Number(idx.pe_baseline_sum || 0);
+      const peCurrVal = Number(idx.pe_current_sum || 0);
+      const hasCeData = ceBaseVal > 0 && ceCurrVal > 0;
+      const hasPeData = peBaseVal > 0 && peCurrVal > 0;
 
-      const peBase = idx.pe_baseline_sum ? Number(idx.pe_baseline_sum).toFixed(2) : '-';
-      const peCurr = idx.pe_current_sum ? Number(idx.pe_current_sum).toFixed(2) : '-';
+      const ceBase = ceBaseVal > 0 ? ceBaseVal.toFixed(2) : '<span class="text-red text-xs">MISSING</span>';
+      const ceCurr = ceCurrVal > 0 ? ceCurrVal.toFixed(2) : '<span class="text-dim">-</span>';
+      const cePct = idx.ce_pct !== undefined ? idx.ce_pct : 0.0;
+      const cePctHtml = hasCeData ? fmtPct(cePct) : '<span class="text-red font-mono text-xs">NO DATA</span>';
+
+      const peBase = peBaseVal > 0 ? peBaseVal.toFixed(2) : '<span class="text-red text-xs">MISSING</span>';
+      const peCurr = peCurrVal > 0 ? peCurrVal.toFixed(2) : '<span class="text-dim">-</span>';
       const pePct = idx.pe_pct !== undefined ? idx.pe_pct : 0.0;
+      const pePctHtml = hasPeData ? fmtPct(pePct) : '<span class="text-red font-mono text-xs">NO DATA</span>';
 
       const rawSig = idx.raw_signal || 'Neutral';
       const score = idx.score !== undefined ? Number(idx.score) : (Number(cePct) - Number(pePct));
       const scoreSign = score > 0 ? '+' : '';
       const scoreCls = score > 0 ? 'text-green' : (score < 0 ? 'text-red' : 'text-dim');
       let rawSigBadge = '<span class="text-dim">Neutral</span>';
-      if (rawSig === 'CE Buy') {
-        rawSigBadge = '<span class="bu-badge bu-lb font-bold">CE Buy</span>';
-      } else if (rawSig === 'PE Buy') {
-        rawSigBadge = '<span class="bu-badge bu-sb font-bold">PE Buy</span>';
+      if (!hasCeData || !hasPeData) {
+        rawSigBadge = '<span class="text-red font-mono text-xs">NO DATA</span><br><span class="text-dim font-mono text-xs">Score: -</span>';
+      } else {
+        if (rawSig === 'CE Buy') {
+          rawSigBadge = '<span class="bu-badge bu-lb font-bold">CE Buy</span>';
+        } else if (rawSig === 'PE Buy') {
+          rawSigBadge = '<span class="bu-badge bu-sb font-bold">PE Buy</span>';
+        }
+        rawSigBadge += `<br><span class="font-mono text-xs ${scoreCls}" title="Score = CE % - PE %">Score: ${scoreSign}${score.toFixed(2)}</span>`;
       }
-      rawSigBadge += `<br><span class="font-mono text-xs ${scoreCls}" title="Score = CE % - PE %">Score: ${scoreSign}${score.toFixed(2)}</span>`;
 
       let holdBadge = '<span class="text-dim">-</span>';
       if (idx.confirmed_signal) {
@@ -164,7 +178,9 @@
       }
 
       let decBadge = '<span class="text-dim">No trade</span>';
-      if (idx.confirmed_signal === 'CE Buy' || idx.decision === 'CE Buy') {
+      if (!hasCeData || !hasPeData) {
+        decBadge = '<span class="text-red font-mono text-xs">Awaiting Baseline</span>';
+      } else if (idx.confirmed_signal === 'CE Buy' || idx.decision === 'CE Buy') {
         decBadge = '<span class="text-green font-bold">CE Buy</span>';
       } else if (idx.confirmed_signal === 'PE Buy' || idx.decision === 'PE Buy') {
         decBadge = '<span class="text-red font-bold">PE Buy</span>';
@@ -175,19 +191,19 @@
       html += `<tr>
         <td class="text-left">
           <strong class="font-bold text-bright">${name}</strong><br>
-          <span class="${spotCls}">${spot} (${changeSign}${changePct.toFixed(2)}%)</span>
+          <span class="${spotCls}">${hasSpot ? `${spot} (${changeSign}${changePct.toFixed(2)}%)` : spot}</span>
           <span class="text-dim font-bold">&middot; ATM ${atm}</span>
         </td>
         
         <!-- CE BASKET (6 ITM) -->
         <td class="text-right">${ceBase}</td>
         <td class="text-right font-bold text-bright">${ceCurr}</td>
-        <td class="text-right">${fmtPct(cePct)}</td>
+        <td class="text-right">${cePctHtml}</td>
 
         <!-- PE BASKET (6 ITM) -->
         <td class="text-right">${peBase}</td>
         <td class="text-right font-bold text-bright">${peCurr}</td>
-        <td class="text-right">${fmtPct(pePct)}</td>
+        <td class="text-right">${pePctHtml}</td>
 
         <!-- SIGNAL EVALUATION -->
         <td class="text-center">${rawSigBadge}</td>
@@ -235,17 +251,24 @@
         ? `<span class="font-mono font-bold text-bright">₹${Number(s.pe_ltp).toFixed(2)}</span>`
         : '<span class="text-dim">-</span>';
 
+      const cePctStrikeHtml = (Number(s.ce_snap_ltp || 0) > 0 && Number(s.ce_ltp || 0) > 0)
+        ? fmtPct(s.ce_price_pct)
+        : '<span class="text-dim text-xs">NO DATA</span>';
+      const pePctStrikeHtml = (Number(s.pe_snap_ltp || 0) > 0 && Number(s.pe_ltp || 0) > 0)
+        ? fmtPct(s.pe_price_pct)
+        : '<span class="text-dim text-xs">NO DATA</span>';
+
       html += `<tr class="${isAtm ? 'row-atm' : ''}">
         <!-- CALLS (CE) -->
         <td class="text-right">${ceBase}</td>
         <td class="text-right">${ceLtp}</td>
-        <td class="text-right">${fmtPct(s.ce_price_pct)}</td>
+        <td class="text-right">${cePctStrikeHtml}</td>
 
         <!-- STRIKE -->
         <td class="text-center font-bold text-bright">${Number(s.strike).toLocaleString()} ${atmBadge}</td>
 
         <!-- PUTS (PE) -->
-        <td class="text-right">${fmtPct(s.pe_price_pct)}</td>
+        <td class="text-right">${pePctStrikeHtml}</td>
         <td class="text-right">${peLtp}</td>
         <td class="text-right">${peBase}</td>
       </tr>`;
@@ -262,19 +285,20 @@
   function renderLockedBaseline(lockedData) {
     if (!tbodyLockedBaseline) return;
     if (!lockedData || typeof lockedData !== 'object') {
-      tbodyLockedBaseline.innerHTML = `<tr><td colspan="9" class="text-center text-muted" style="padding: 20px;">Awaiting 09:14:55 baseline snapshot...</td></tr>`;
+      tbodyLockedBaseline.innerHTML = `<tr><td colspan="11" class="text-center text-muted" style="padding: 20px;">Awaiting 09:14:55 baseline snapshot...</td></tr>`;
       return;
     }
 
     const idxInfo = lockedData[activeLockedIndexKey] || Object.values(lockedData)[0];
     if (!idxInfo) {
-      tbodyLockedBaseline.innerHTML = `<tr><td colspan="9" class="text-center text-muted" style="padding: 20px;">No baseline data for selected index.</td></tr>`;
+      tbodyLockedBaseline.innerHTML = `<tr><td colspan="11" class="text-center text-muted" style="padding: 20px;">No baseline data for selected index.</td></tr>`;
       return;
     }
 
     if (elLockedStatusBadge) {
       if (idxInfo.locked) {
-        elLockedStatusBadge.textContent = 'LOCKED AT 09:14:55 IST';
+        const capInfo = idxInfo.baseline_captured_time && idxInfo.baseline_captured_time !== '-' ? ` · Base ${idxInfo.baseline_captured_time}` : '';
+        elLockedStatusBadge.textContent = `LOCKED @ 09:14:55 IST${capInfo}`;
         elLockedStatusBadge.className = 'badge-status-closed';
       } else {
         elLockedStatusBadge.textContent = 'AWAITING 09:14:55 SNAPSHOT';
@@ -284,7 +308,7 @@
 
     const contracts = idxInfo.contracts || [];
     if (!contracts.length) {
-      tbodyLockedBaseline.innerHTML = `<tr><td colspan="9" class="text-center text-muted" style="padding: 20px;">Planning ATM + 5 ITM contracts (6 CE + 6 PE = 12 Options, NO OTM)...</td></tr>`;
+      tbodyLockedBaseline.innerHTML = `<tr><td colspan="11" class="text-center text-muted" style="padding: 20px;">Planning contracts (Awaiting live 09:14:55 quotes)...</td></tr>`;
       return;
     }
 
@@ -306,6 +330,8 @@
       const refVal = Number(c.ref_ltp || 0);
       const refSrc = c.ref_source || (refVal > 0 ? 'live_091455' : 'MISSING_091455');
       const isMissing = refVal <= 0 || refSrc === 'MISSING_091455';
+      const baseVal = Number(c.baseline_0915_ltp || 0);
+      const capTimeMs = c.first_tick_time_ist || '-';
       const statusBadge = isMissing
         ? '<span class="badge-status-open" style="background: rgba(239,68,68,0.2); color: #f87171;">MISSING 09:14:55</span>'
         : (idxInfo.locked
@@ -321,6 +347,8 @@
         <td class="text-right font-mono font-bold ${isMissing ? 'text-red' : 'text-cyan'}">₹${refVal.toFixed(2)}</td>
         <td class="text-center font-mono text-dim text-xs">${refSrc}</td>
         <td class="text-center font-mono text-dim text-xs">${c.lock_time || '09:14:55'}</td>
+        <td class="text-right font-mono font-bold ${baseVal > 0 ? 'text-green' : 'text-dim'}">${baseVal > 0 ? '₹' + baseVal.toFixed(2) : '-'}</td>
+        <td class="text-center font-mono text-xs text-bright">${capTimeMs}</td>
         <td class="text-center">${statusBadge}</td>
       </tr>`;
     });
@@ -512,9 +540,10 @@
       }
 
       if (data.mode) elMode.textContent = `${data.mode.toUpperCase()} MODE`;
-      if (data.baseline_time) elBaseline.textContent = `Baseline: ${data.baseline_time} snapshot`;
+      if (data.baseline_time) elBaseline.textContent = `Baseline: ${data.baseline_time}`;
       if (data.today_trades !== undefined) {
         elTradesCounter.textContent = `Today's Trades: ${data.today_trades} | Net P&L: ₹${(data.today_net_pnl || 0).toFixed(2)}`;
+        if (badgeTradesCount) badgeTradesCount.textContent = data.today_trades;
       }
 
       // Render Tables
@@ -536,6 +565,9 @@
       // Render 09:14:55 Pre-Market Locked Baseline Basket (Settings Card)
       if (data.locked_091455) {
         renderLockedBaseline(data.locked_091455);
+      }
+      if (data.stocks_first_tick_proof) {
+        renderStocksFirstTickProof(data.stocks_first_tick_proof);
       }
 
       // Sync Pre-Defined Controls Pills
@@ -567,6 +599,13 @@
           // Trigger instant refresh
           fetchDashboardData();
         } catch (_) {}
+      });
+
+      sseSource.addEventListener('strategy_trade', () => {
+        fetchDashboardData();
+        if (typeof loadTradesJournal === 'function') {
+          loadTradesJournal();
+        }
       });
 
       sseSource.addEventListener('alert', e => {
@@ -730,31 +769,99 @@
     let html = '';
     rows.forEach(r => {
       const score = Number(r.score || 0);
-      const scoreCls = score > 0 ? 'text-green font-bold' : (score < 0 ? 'text-red font-bold' : 'text-dim');
-      const scoreSign = score > 0 ? '+' : '';
+      const ceCap = Number(r.ce_captured_count || 0);
+      const ceTot = Number(r.ce_total_count || 6);
+      const peCap = Number(r.pe_captured_count || 0);
+      const peTot = Number(r.pe_total_count || 6);
+      const ceBaseSum = Number(r.ce_baseline_sum || 0);
+      const ceCurrSum = Number(r.ce_current_sum || 0);
+      const peBaseSum = Number(r.pe_baseline_sum || 0);
+      const peCurrSum = Number(r.pe_current_sum || 0);
+      const isComplete = Boolean(r.basket_complete);
+      const bothTicking = Boolean(r.both_sides_ticking);
+      const isNoData = (ceCap === 0 && peCap === 0 && ceBaseSum <= 0 && peBaseSum <= 0);
+      const isRankable = isComplete && bothTicking;
+
+      const ceCovCls = ceCap >= ceTot ? 'text-green' : (ceCap === 0 ? 'text-red' : 'text-gold');
+      const peCovCls = peCap >= peTot ? 'text-green' : (peCap === 0 ? 'text-red' : 'text-gold');
+
+      const fmtSidePct = (pctVal, cap, tot, baseSum, currSum, sideTicking) => {
+        if (cap === 0 || baseSum <= 0 || currSum <= 0) {
+          return '<span class="text-red font-mono text-xs">NO DATA</span>';
+        }
+        if (cap < tot) {
+          return `<span class="text-gold font-mono text-xs">WAIT ${cap}/${tot}</span>`;
+        }
+        if (isComplete && !sideTicking) {
+          return '<span class="text-gold font-mono text-xs">FROZEN</span>';
+        }
+        if (!isRankable) {
+          return '<span class="text-dim font-mono text-xs">WAIT</span>';
+        }
+        return fmtPct(pctVal);
+      };
+
+      const cePctCell = fmtSidePct(r.ce_pct, ceCap, ceTot, ceBaseSum, ceCurrSum, Boolean(r.ce_ticking));
+      const pePctCell = fmtSidePct(r.pe_pct, peCap, peTot, peBaseSum, peCurrSum, Boolean(r.pe_ticking));
+
+      let scoreCell = '<span class="text-dim font-mono">-</span>';
+      if (isNoData) {
+        scoreCell = '<span class="text-red font-mono text-xs">NO DATA</span>';
+      } else if (isComplete && !bothTicking) {
+        scoreCell = '<span class="text-gold font-mono text-xs">FROZEN</span>';
+      } else if (isRankable) {
+        const scoreCls = score > 0 ? 'text-green font-bold' : (score < 0 ? 'text-red font-bold' : 'text-dim');
+        const scoreSign = score > 0 ? '+' : '';
+        scoreCell = `<span class="font-mono ${scoreCls}">${scoreSign}${score.toFixed(2)}</span>`;
+      }
+
       let sigHtml = '<span class="text-dim">Neutral</span>';
-      if (r.confirmed_signal) {
+      if (isNoData && !r.has_position) {
+        sigHtml = '<span class="badge-status-open" style="background: rgba(239,68,68,0.18); color: #f87171; font-size: 11px;">NO DATA / MISSING</span>';
+      } else if (!isComplete && !r.has_position) {
+        sigHtml = `<span class="badge-status-open" style="background: rgba(245,158,11,0.18); color: #fbbf24; font-size: 11px;">WAITING ${ceCap}/${ceTot} CE &middot; ${peCap}/${peTot} PE</span>`;
+      } else if (isComplete && !bothTicking && !r.has_position) {
+        const frozenSide = (!r.ce_ticking && !r.pe_ticking) ? 'CE & PE' : (!r.ce_ticking ? 'CE' : 'PE');
+        sigHtml = `<span class="badge-status-open" style="background: rgba(245,158,11,0.18); color: #fbbf24; font-size: 11px;">FROZEN ${frozenSide}</span>`;
+      } else if (r.confirmed_signal) {
         const cls = r.confirmed_signal === 'CE Buy' ? 'bu-lb' : 'bu-sb';
         sigHtml = `<span class="bu-badge ${cls} font-bold">${r.confirmed_signal} (CONFIRMED)</span>`;
       } else if (r.raw_signal && r.raw_signal !== 'Neutral') {
         const cls = r.raw_signal === 'CE Buy' ? 'bu-lb' : 'bu-sb';
         sigHtml = `<span class="bu-badge ${cls}">${r.raw_signal} (${Math.round(r.hold_elapsed_sec || 0)}s/${Math.round(r.whipsaw_sec || 10)}s)</span>`;
       }
+
       const statusHtml = r.has_position
         ? '<span class="badge-status-open">IN POSITION</span>'
-        : `<span class="text-dim font-mono text-xs">${r.state || 'ARMED'}</span>`;
+        : (isNoData
+            ? '<span class="badge-status-open" style="background: rgba(239,68,68,0.18); color: #f87171; font-size:10px;">MISSING</span>'
+            : (isComplete
+                ? (bothTicking
+                    ? `<span class="badge-status-closed" style="font-size:10px;">COMPLETE ${ceCap}/${ceTot}</span>`
+                    : `<span class="badge-status-open" style="background: rgba(245,158,11,0.18); color: #fbbf24; font-size:10px;">FROZEN SIDE</span>`)
+                : `<span class="badge-status-open" style="background: rgba(245,158,11,0.18); color: #fbbf24; font-size:10px;">PARTIAL ${ceCap}/${ceTot}&middot;${peCap}/${peTot}</span>`));
 
-      html += `<tr>
-        <td class="text-center font-mono font-bold text-dim">#${r.rank || '-'}</td>
+      const spotText = Number(r.spot_price || 0) > 0
+        ? `₹${Number(r.spot_price).toFixed(2)} &middot; ATM ${Number(r.atm_strike || 0).toLocaleString()} (Lot ${r.lot_size || '-'})`
+        : `<span class="text-red">Spot NO DATA</span> (Lot ${r.lot_size || '-'})`;
+
+      html += `<tr class="stock-rank-row" data-stock-sym="${r.symbol || ''}" style="cursor: pointer;" title="Click to inspect 6 CE + 6 PE strikes for ${r.symbol || r.key}">
+        <td class="text-center font-mono font-bold text-dim">${r.rank ? `#${r.rank}` : '-'}</td>
         <td class="text-left">
-          <strong class="font-bold text-bright">${r.symbol || r.key}</strong><br>
-          <span class="text-dim font-mono text-xs">₹${Number(r.spot_price || 0).toFixed(2)} &middot; ATM ${Number(r.atm_strike || 0).toLocaleString()} (Lot ${r.lot_size || '-'})</span>
+          <strong class="font-bold text-bright">${r.symbol || r.key}</strong> <span class="text-cyan text-xs" style="opacity:0.8;">🔍 Strikes</span><br>
+          <span class="text-dim font-mono text-xs">${spotText}</span>
         </td>
-        <td class="text-right font-mono text-xs">${Number(r.ce_baseline_sum || 0).toFixed(1)} / <strong class="text-bright">${Number(r.ce_current_sum || 0).toFixed(1)}</strong></td>
-        <td class="text-right font-mono">${fmtPct(r.ce_pct)}</td>
-        <td class="text-right font-mono text-xs">${Number(r.pe_baseline_sum || 0).toFixed(1)} / <strong class="text-bright">${Number(r.pe_current_sum || 0).toFixed(1)}</strong></td>
-        <td class="text-right font-mono">${fmtPct(r.pe_pct)}</td>
-        <td class="text-right font-mono ${scoreCls}">${scoreSign}${score.toFixed(2)}</td>
+        <td class="text-right font-mono text-xs">
+          ${ceBaseSum > 0 ? ceBaseSum.toFixed(1) : '<span class="text-red">-</span>'} / <strong class="text-bright">${ceCurrSum > 0 ? ceCurrSum.toFixed(1) : '-'}</strong><br>
+          <span class="${ceCovCls}" style="font-size: 10px;">[${ceCap}/${ceTot} CE]</span>
+        </td>
+        <td class="text-right font-mono">${cePctCell}</td>
+        <td class="text-right font-mono text-xs">
+          ${peBaseSum > 0 ? peBaseSum.toFixed(1) : '<span class="text-red">-</span>'} / <strong class="text-bright">${peCurrSum > 0 ? peCurrSum.toFixed(1) : '-'}</strong><br>
+          <span class="${peCovCls}" style="font-size: 10px;">[${peCap}/${peTot} PE]</span>
+        </td>
+        <td class="text-right font-mono">${pePctCell}</td>
+        <td class="text-right">${scoreCell}</td>
         <td class="text-center">${sigHtml}</td>
         <td class="text-center">${statusHtml}</td>
       </tr>`;
@@ -810,8 +917,8 @@
       inpMax.value = cfg.max_entry_premium;
     }
     const guardStrike = document.getElementById('guard-strike-filter');
-    if (guardStrike && cfg.entry_itm_depth !== undefined) {
-      guardStrike.textContent = `ITM ${cfg.entry_itm_depth} · ₹${Number(cfg.min_entry_premium || 50)} – ₹${Number(cfg.max_entry_premium || 2500)} Premium Band`;
+    if (guardStrike) {
+      guardStrike.textContent = `Min Spread ITM (ZERO OTM) · ₹${Number(cfg.min_entry_premium || 50)} – ₹${Number(cfg.max_entry_premium || 2500)} Premium Band`;
     }
     const guardWhip = document.getElementById('guard-whipsaw');
     if (guardWhip && cfg.whipsaw_sec !== undefined) {
@@ -1468,6 +1575,46 @@
     });
   }
 
+  function renderStocksFirstTickProof(stocksProof) {
+    const tbody = document.getElementById('tbody-stocks-proof');
+    const badge = document.getElementById('stocks-proof-summary-badge');
+    if (!tbody || !Array.isArray(stocksProof)) return;
+    if (!stocksProof.length) {
+      tbody.innerHTML = `<tr><td colspan="10" class="text-center text-muted" style="padding: 20px;">No 50-stock first-tick data yet.</td></tr>`;
+      return;
+    }
+    let capturedCnt = 0;
+    let html = '';
+    stocksProof.forEach((s, idx) => {
+      const st = s.status || 'MISSING';
+      if (st === 'CAPTURED') capturedCnt++;
+      const statusBadge = st === 'CAPTURED'
+        ? '<span class="badge-status-closed">CAPTURED</span>'
+        : (st.startsWith('LATE')
+          ? '<span class="badge-status-open" style="background: rgba(245,158,11,0.2); color: #fbbf24;">' + st + '</span>'
+          : '<span class="badge-status-open" style="background: rgba(239,68,68,0.2); color: #f87171;">MISSING</span>');
+      const spTxt = s.spread_pct !== null && s.spread_pct !== undefined ? `${Number(s.spread_pct).toFixed(2)}%` : '-';
+      const refLtp = Number(s.locked_091455_ltp || 0);
+      const ftLtp = Number(s.first_tick_ltp || 0);
+      html += `<tr>
+        <td class="text-center font-mono text-dim">${idx + 1}</td>
+        <td class="text-left font-bold text-bright font-mono">${s.symbol || '-'}</td>
+        <td class="text-right font-mono text-dim">₹${Number(s.spot_price || 0).toFixed(2)} / ${s.atm_strike || '-'}</td>
+        <td class="text-left font-mono text-xs text-bright">${s.contract_symbol || '-'}</td>
+        <td class="text-right font-mono ${refLtp > 0 ? 'text-cyan' : 'text-red'}">${refLtp > 0 ? '₹' + refLtp.toFixed(2) : 'MISSING'}</td>
+        <td class="text-right font-mono font-bold ${ftLtp > 0 ? 'text-green' : 'text-dim'}">${ftLtp > 0 ? '₹' + ftLtp.toFixed(2) : '-'}</td>
+        <td class="text-center font-mono text-xs text-bright">${s.first_tick_time_ist || '-'}</td>
+        <td class="text-right font-mono text-xs">${spTxt}</td>
+        <td class="text-center font-mono text-xs">${s.path1_side || '-'}</td>
+        <td class="text-center">${statusBadge}</td>
+      </tr>`;
+    });
+    tbody.innerHTML = html;
+    if (badge) {
+      badge.textContent = `${capturedCnt} / ${stocksProof.length} CAPTURED <=400ms`;
+    }
+  }
+
   // 09:16 Baseline Proof CSV buttons
   ['btn-export-baseline-proof', 'btn-download-proof-top', 'btn-download-baseline-proof'].forEach(id => {
     const el = document.getElementById(id);
@@ -1477,6 +1624,51 @@
       });
     }
   });
+
+  // Dedicated 50-Stock First-Tick & Baseline Proof CSV buttons
+  ['btn-download-stocks-proof', 'btn-download-stocks-proof-card'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.addEventListener('click', () => {
+        window.location.href = '/api/strategy/stocks-proof.csv';
+      });
+    }
+  });
+
+  // Raw Upstox Tick Data Export (Settings Card)
+  const selectRawTicksDate = document.getElementById('select-raw-ticks-date');
+  const selectRawTicksWindow = document.getElementById('select-raw-ticks-window');
+  const btnDownloadRawTicks = document.getElementById('btn-download-raw-ticks');
+
+  async function loadRawTickDates() {
+    if (!selectRawTicksDate) return;
+    try {
+      const res = await fetch('/api/raw-ticks/dates');
+      if (!res.ok) return;
+      const data = await res.json();
+      const dates = data.dates || [];
+      const today = data.today || new Date().toISOString().split('T')[0];
+      const prevVal = selectRawTicksDate.value || 'today';
+      let html = `<option value="today">Today (${today} · Up to Now)</option>`;
+      dates.forEach(d => {
+        if (d !== today) {
+          html += `<option value="${d}">${d}</option>`;
+        }
+      });
+      selectRawTicksDate.innerHTML = html;
+      selectRawTicksDate.value = prevVal;
+    } catch (err) {
+      console.warn('Error loading raw tick dates:', err);
+    }
+  }
+
+  if (btnDownloadRawTicks) {
+    btnDownloadRawTicks.addEventListener('click', () => {
+      const dt = selectRawTicksDate ? selectRawTicksDate.value : 'today';
+      const win = selectRawTicksWindow ? selectRawTicksWindow.value : 'full';
+      window.location.href = `/api/raw-ticks/export.csv?date=${encodeURIComponent(dt)}&window=${encodeURIComponent(win)}`;
+    });
+  }
 
   // Configurable Strategy Pills (ITM Depth, Whipsaw, Max Bullish/Bearish)
   document.querySelectorAll('.btn-cfg-pill').forEach(btn => {
@@ -1524,16 +1716,113 @@
     });
   }
 
+  // Per-Strike Stock Basket Breakdown Modal
+  let openBreakdownSymbol = null;
+  const modalStockBreakdown = document.getElementById('modal-stock-breakdown');
+  const btnCloseStockModal = document.getElementById('btn-close-stock-modal');
+
+  async function loadStockBreakdownModal(symbol) {
+    if (!modalStockBreakdown || !symbol) return;
+    openBreakdownSymbol = symbol;
+    modalStockBreakdown.style.display = 'flex';
+    try {
+      const res = await fetch(`/api/strategy/stocks/${encodeURIComponent(symbol)}/breakdown`);
+      if (!res.ok) return;
+      const d = await res.json();
+      const titleEl = document.getElementById('modal-sb-title');
+      const metaEl = document.getElementById('modal-sb-meta');
+      const badgeEl = document.getElementById('modal-sb-badge');
+      if (titleEl) titleEl.textContent = `${d.symbol} · 6 CE + 6 PE Per-Strike Basket`;
+      if (metaEl) metaEl.textContent = `Spot: ₹${Number(d.spot_price || 0).toFixed(2)} | ATM: ${d.atm_strike} | Step: ${d.step} | Lot: ${d.lot_size} | Score: ${Number(d.score || 0) >= 0 ? '+' : ''}${Number(d.score || 0).toFixed(2)}%`;
+      if (badgeEl) {
+        if (d.basket_complete) {
+          badgeEl.className = 'badge-status-closed';
+          badgeEl.style.background = '';
+          badgeEl.style.color = '';
+          badgeEl.textContent = `COMPLETE (${d.ce_captured_count}/${d.ce_total_count} CE · ${d.pe_captured_count}/${d.pe_total_count} PE)`;
+        } else {
+          badgeEl.className = 'badge-status-open';
+          badgeEl.style.background = 'rgba(245,158,11,0.2)';
+          badgeEl.style.color = '#fbbf24';
+          badgeEl.textContent = `PARTIAL (${d.ce_captured_count}/${d.ce_total_count} CE · ${d.pe_captured_count}/${d.pe_total_count} PE) · PAUSED`;
+        }
+      }
+
+      const renderSide = (items, tbodyId, tfootId, hdrId, label, baseSum, liveSum, pctVal, cap, tot) => {
+        const hdr = document.getElementById(hdrId);
+        const tb = document.getElementById(tbodyId);
+        const tf = document.getElementById(tfootId);
+        if (hdr) hdr.textContent = `${label} · ${cap}/${tot} CAPTURED`;
+        if (tb) {
+          tb.innerHTML = (items || []).map(it => {
+            const stCls = it.status === 'CAPTURED'
+              ? 'badge-status-closed'
+              : (it.status === 'NO_0915_BASE' ? 'badge-status-open' : 'text-red font-mono text-xs');
+            return `<tr>
+              <td class="text-left font-mono"><strong>${it.strike}</strong> <span class="text-dim text-xs">(${it.role})</span></td>
+              <td class="text-right font-mono text-cyan">${it.locked_091455 > 0 ? '₹' + Number(it.locked_091455).toFixed(2) : '-'}</td>
+              <td class="text-right font-mono">${it.baseline_0915 > 0 ? '₹' + Number(it.baseline_0915).toFixed(2) : '<span class="text-red">MISSING</span>'}</td>
+              <td class="text-right font-mono font-bold text-bright">${it.ltp > 0 ? '₹' + Number(it.ltp).toFixed(2) : '<span class="text-dim">0.00</span>'}</td>
+              <td class="text-right font-mono">${it.baseline_0915 > 0 && it.ltp > 0 ? fmtPct(it.pct) : '-'}</td>
+              <td class="text-center"><span class="${stCls}" style="font-size:10px;">${it.status}</span></td>
+            </tr>`;
+          }).join('');
+        }
+        if (tf) {
+          tf.innerHTML = `<tr style="background: rgba(30,41,59,0.75); border-top: 2px solid #475569;">
+            <td class="text-left font-bold text-bright">TOTAL SUM (${cap}/${tot})</td>
+            <td class="text-right font-mono text-dim">-</td>
+            <td class="text-right font-mono font-bold text-bright">₹${Number(baseSum || 0).toFixed(2)}</td>
+            <td class="text-right font-mono font-bold text-bright">₹${Number(liveSum || 0).toFixed(2)}</td>
+            <td class="text-right font-mono font-bold">${cap >= tot ? fmtPct(pctVal) : '<span class="text-gold">PARTIAL</span>'}</td>
+            <td class="text-center font-mono text-xs">${cap >= tot ? '6/6 OK' : 'WAIT 6/6'}</td>
+          </tr>`;
+        }
+      };
+
+      renderSide(d.ce_strikes, 'tbody-modal-sb-ce', 'tfoot-modal-sb-ce', 'modal-sb-ce-hdr', 'CALLS (CE)', d.ce_baseline_sum, d.ce_current_sum, d.ce_pct, d.ce_captured_count, d.ce_total_count);
+      renderSide(d.pe_strikes, 'tbody-modal-sb-pe', 'tfoot-modal-sb-pe', 'modal-sb-pe-hdr', 'PUTS (PE)', d.pe_baseline_sum, d.pe_current_sum, d.pe_pct, d.pe_captured_count, d.pe_total_count);
+    } catch (err) {
+      console.warn('Error loading stock breakdown:', err);
+    }
+  }
+
+  const tblStocksRankings = document.getElementById('tbody-stock-rankings');
+  if (tblStocksRankings) {
+    tblStocksRankings.addEventListener('click', (e) => {
+      const tr = e.target.closest('tr[data-stock-sym]');
+      if (tr && tr.dataset.stockSym) {
+        loadStockBreakdownModal(tr.dataset.stockSym);
+      }
+    });
+  }
+  if (btnCloseStockModal && modalStockBreakdown) {
+    btnCloseStockModal.addEventListener('click', () => {
+      modalStockBreakdown.style.display = 'none';
+      openBreakdownSymbol = null;
+    });
+    modalStockBreakdown.addEventListener('click', (e) => {
+      if (e.target === modalStockBreakdown) {
+        modalStockBreakdown.style.display = 'none';
+        openBreakdownSymbol = null;
+      }
+    });
+  }
+
   // Initial Boot
   fetchDashboardData();
   loadTradeDates();
   loadTradesJournal();
   loadMomentumDates();
   loadMomentumJournal();
+  loadRawTickDates();
   setupSSE();
   // Continuous fallback polling every 2 seconds
   setInterval(() => {
     fetchDashboardData();
+    if (openBreakdownSymbol && modalStockBreakdown && modalStockBreakdown.style.display !== 'none') {
+      loadStockBreakdownModal(openBreakdownSymbol);
+    }
     if (paneTrades && paneTrades.style.display !== 'none') {
       loadTradesJournal();
     }
