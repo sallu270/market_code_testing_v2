@@ -426,7 +426,7 @@
               </div>
               <div class="guard-item">
                 <span class="guard-label">Strike &amp; Premium Filter:</span>
-                <span class="guard-val text-gold font-mono font-bold" id="guard-strike-filter">ITM 2 (Default, ZERO OTM) &middot; ₹50 &ndash; ₹2,500 Premium Band</span>
+                <span class="guard-val text-gold font-mono font-bold" id="guard-strike-filter">Min Spread ITM (ZERO OTM) &middot; ₹50 &ndash; ₹2,500 Premium Band</span>
               </div>
               <div class="guard-item">
                 <span class="guard-label">Whipsaw Filter:</span>
@@ -450,25 +450,9 @@
 
         <!-- Card: Configurable Strategy Parameters & Filters -->
         <div class="settings-card" style="margin-top: 20px;">
-          <h3 class="settings-card-title">🎯 Strategy Execution Controls (ITM Depth, Premium Filter, Whipsaw, Top N Stocks)</h3>
-          <p class="settings-card-sub">Configure ITM strike selection (default ITM 2), premium band (₹50–₹2,500), whipsaw hold window, and Top N bullish/bearish stock trades.</p>
+          <h3 class="settings-card-title">🎯 Strategy Execution Controls (Premium Filter, Whipsaw, Top N Stocks)</h3>
+          <p class="settings-card-sub">Configure option premium band (₹50–₹2,500), whipsaw hold window, and Top N bullish/bearish stock trades. Entry strike uses tightest-spread ITM.</p>
           <div class="settings-rows">
-            <div class="settings-row">
-              <div class="row-info">
-                <div>
-                  <strong class="font-bold text-bright">Entry Strike Selection</strong>
-                  <span class="text-dim font-mono text-xs">(ITM Depth from ATM)</span>
-                </div>
-              </div>
-              <div class="row-right">
-                <div class="pill-group" id="pill-group-itm-depth">
-                  <button class="pill-btn btn-cfg-pill" data-cfg="entry_itm_depth" data-val="1">ITM 1</button>
-                  <button class="pill-btn btn-cfg-pill active" data-cfg="entry_itm_depth" data-val="2">ITM 2</button>
-                  <button class="pill-btn btn-cfg-pill" data-cfg="entry_itm_depth" data-val="3">ITM 3</button>
-                  <button class="pill-btn btn-cfg-pill" data-cfg="entry_itm_depth" data-val="4">ITM 4</button>
-                </div>
-              </div>
-            </div>
 
             <div class="settings-row">
               <div class="row-info">
@@ -530,11 +514,12 @@
         <div class="settings-card" style="margin-top: 24px;">
           <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
             <div>
-              <h3 class="settings-card-title">🔒 09:14:55 Pre-Market Locked Baseline &amp; 09:16 Proof (ATM + 5 ITM &middot; 12 Options, NO OTM)</h3>
-              <p class="settings-card-sub">Exact snapshot of ATM + 5 ITM options (6 CE + 6 PE = 12 contracts, NO OTM) locked at 09:14:55 IST for Path 1 &amp; unified 09:15:00 baseline.</p>
+              <h3 class="settings-card-title">🔒 09:14:55 Pre-Market Locked Baseline &amp; 09:16 Proof (3 Indices &middot; Live Quotes Only)</h3>
+              <p class="settings-card-sub">Live snapshot locked at 09:14:55 IST (no prev_close) for Strategy 1 First Positive Tick &amp; minimal spread selection.</p>
             </div>
-            <div style="display: flex; align-items: center; gap: 12px;">
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
               <button class="btn btn-sm btn-outline" id="btn-download-baseline-proof" title="Download full 09:16 Baseline Proof CSV for all 53 underlyings">📥 Download 09:16 Proof CSV</button>
+              <button class="btn btn-sm btn-outline" id="btn-download-stocks-proof" title="Download dedicated CSV for 50 NIFTY Stocks First-Tick &amp; Baseline Proof">📥 Download Stocks Proof CSV</button>
               <span id="locked-status-badge" class="badge-status-open" style="font-size: 11px; padding: 4px 10px;">LOCKED AT 09:14:55</span>
               <div class="index-tabs" id="locked-baseline-tabs">
                 <button class="tab-btn active" data-index="NSE_INDEX|Nifty 50">NIFTY 50</button>
@@ -552,16 +537,74 @@
                   <th class="text-center">SIDE</th>
                   <th class="text-center">TYPE</th>
                   <th class="text-right">STRIKE</th>
-                  <th class="text-right">LOCKED REF PRICE (₹)</th>
+                  <th class="text-right">LOCKED REF (09:14:55)</th>
                   <th class="text-center">REF SOURCE</th>
                   <th class="text-center">LOCK TIME</th>
+                  <th class="text-right">09:15 BASE (₹)</th>
+                  <th class="text-center">09:15 CAPTURE TIME (ms)</th>
                   <th class="text-center">STATUS</th>
                 </tr>
               </thead>
               <tbody id="tbody-locked-baseline">
-                <tr><td colspan="9" class="text-center text-muted" style="padding: 20px;">Awaiting 09:14:55 locked baseline snapshot...</td></tr>
+                <tr><td colspan="11" class="text-center text-muted" style="padding: 20px;">Awaiting 09:14:55 locked baseline snapshot...</td></tr>
               </tbody>
             </table>
+          </div>
+        </div>
+
+        <!-- Card: 50 NIFTY 50 Stocks First-Tick & 09:14:55 Live Lock Proof -->
+        <div class="settings-card" style="margin-top: 24px;">
+          <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
+            <div>
+              <h3 class="settings-card-title">📊 50 NIFTY 50 Stocks &middot; 09:14:55 Live Lock &amp; 09:15 First Positive Tick Proof</h3>
+              <p class="settings-card-sub">Per-stock live lock at 09:14:55, first post-open option tick price, exchange timestamp (ms), spread %, and Strategy 1 status.</p>
+            </div>
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <span id="stocks-proof-summary-badge" class="badge-status-open" style="font-size: 11px; padding: 4px 10px;">0 / 50 CAPTURED</span>
+              <button class="btn btn-sm btn-outline" id="btn-download-stocks-proof-card" title="Download dedicated CSV for 50 NIFTY Stocks First-Tick &amp; Baseline Proof">📥 Stocks CSV</button>
+            </div>
+          </div>
+          <div class="table-card" style="max-height: 420px; overflow-y: auto;">
+            <table class="data-table" id="table-stocks-proof">
+              <thead>
+                <tr>
+                  <th class="text-center">#</th>
+                  <th class="text-left">STOCK</th>
+                  <th class="text-right">SPOT / ATM</th>
+                  <th class="text-left">OPTION CONTRACT</th>
+                  <th class="text-right">09:14:55 LIVE REF</th>
+                  <th class="text-right">1ST TICK LTP</th>
+                  <th class="text-center">EXCH TIME (ms)</th>
+                  <th class="text-right">SPREAD %</th>
+                  <th class="text-center">PATH 1</th>
+                  <th class="text-center">STATUS</th>
+                </tr>
+              </thead>
+              <tbody id="tbody-stocks-proof">
+                <tr><td colspan="10" class="text-center text-muted" style="padding: 20px;">Awaiting 50-stock first-tick capture data...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Card: Raw Upstox Tick Data Export (Read-Only Streaming) -->
+        <div class="settings-card" style="margin-top: 24px;">
+          <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
+            <div>
+              <h3 class="settings-card-title">🗄️ Raw Upstox Tick Data Export (SQLite Read-Only Stream)</h3>
+              <p class="settings-card-sub">Download all raw exchange ticks received for Today (up to current second) or any past session date — zero impact on live strategy execution.</p>
+            </div>
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+              <select id="select-raw-ticks-date" class="filter-select" title="Select date for raw tick data">
+                <option value="today">Today (So Far)</option>
+              </select>
+              <select id="select-raw-ticks-window" class="filter-select" title="Select time window">
+                <option value="full">Full Day (Up to Now)</option>
+                <option value="0915_1s">09:15:00 – 09:15:01 (First 1s Proof)</option>
+                <option value="0915_1m">09:15:00 – 09:16:00 (First 1m)</option>
+              </select>
+              <button class="btn btn-sm btn-primary" id="btn-download-raw-ticks" title="Stream raw Upstox ticks to CSV without pausing the strategy">📥 Download Raw Data CSV</button>
+            </div>
           </div>
         </div>
 
@@ -750,6 +793,59 @@
 
   </div>
 
-  <script src="/static/js/dashboard.js?v=3.0"></script>
+  <!-- Per-Strike Stock Basket Breakdown Modal -->
+  <div id="modal-stock-breakdown" style="display:none; position:fixed; inset:0; background:rgba(5,8,16,0.82); z-index:9999; align-items:center; justify-content:center; padding:18px; backdrop-filter:blur(4px);">
+    <div style="background:#0f172a; border:1px solid #334155; border-radius:12px; width:100%; max-width:1100px; max-height:90vh; overflow-y:auto; padding:20px; box-shadow:0 20px 50px rgba(0,0,0,0.6);">
+      <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px; margin-bottom:14px; border-bottom:1px solid #1e293b; padding-bottom:12px;">
+        <div>
+          <h3 id="modal-sb-title" style="margin:0; font-size:18px; color:#f8fafc;">STOCK · 6 CE + 6 PE Per-Strike Basket</h3>
+          <div id="modal-sb-meta" class="font-mono text-xs text-dim" style="margin-top:4px;">Loading strike breakdown...</div>
+        </div>
+        <div style="display:flex; align-items:center; gap:10px;">
+          <span id="modal-sb-badge" class="badge-status-open" style="font-size:11px; padding:4px 10px;">-</span>
+          <button id="btn-close-stock-modal" class="btn btn-sm btn-outline" style="padding:4px 12px;">✕ Close</button>
+        </div>
+      </div>
+
+      <div class="grid-split-2" style="gap:16px;">
+        <div class="table-card" style="margin:0;">
+          <table class="data-table">
+            <thead>
+              <tr><th colspan="6" class="col-grp-ce text-center" id="modal-sb-ce-hdr">CALLS (CE) · ATM + 5 ITM</th></tr>
+              <tr class="sub-headers">
+                <th class="text-left">STRIKE</th>
+                <th class="text-right">09:14:55 LOCK</th>
+                <th class="text-right">09:15 BASE</th>
+                <th class="text-right">LIVE LTP</th>
+                <th class="text-right">CE %</th>
+                <th class="text-center">STATUS</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-modal-sb-ce"></tbody>
+            <tfoot id="tfoot-modal-sb-ce"></tfoot>
+          </table>
+        </div>
+        <div class="table-card" style="margin:0;">
+          <table class="data-table">
+            <thead>
+              <tr><th colspan="6" class="col-grp-pe text-center" id="modal-sb-pe-hdr">PUTS (PE) · ATM + 5 ITM</th></tr>
+              <tr class="sub-headers">
+                <th class="text-left">STRIKE</th>
+                <th class="text-right">09:14:55 LOCK</th>
+                <th class="text-right">09:15 BASE</th>
+                <th class="text-right">LIVE LTP</th>
+                <th class="text-right">PE %</th>
+                <th class="text-center">STATUS</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-modal-sb-pe"></tbody>
+            <tfoot id="tfoot-modal-sb-pe"></tfoot>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/js/dashboard.js?v=3.3"></script>
 </body>
 </html>

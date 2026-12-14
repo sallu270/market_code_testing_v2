@@ -231,6 +231,10 @@ class MarketDatabase:
             self._add_column_if_missing("strategy_trades", "atm_strike", "REAL")
             self._add_column_if_missing("strategy_trades", "score", "REAL DEFAULT 0.0")
             self._add_column_if_missing("strategy_trades", "rank", "INTEGER DEFAULT 0")
+            self._add_column_if_missing("strategy_trades", "bot_latency_ms", "REAL")
+            self._add_column_if_missing("strategy_trades", "network_latency_ms", "REAL")
+            self._add_column_if_missing("strategy_trades", "build_up", "TEXT")
+            self._add_column_if_missing("strategy_trades", "strategy", "TEXT")
             self._add_column_if_missing("strategy_signals", "instrument_name", "TEXT")
             self._add_column_if_missing("strategy_signals", "bid_price", "REAL")
             self._add_column_if_missing("strategy_signals", "ask_price", "REAL")
@@ -677,18 +681,6 @@ class MarketDatabase:
 
     def insert_strategy_trade(self, trade: dict[str, Any]) -> None:
         with self._lock:
-            # Ensure migration columns exist
-            for col_name, col_type in [
-                ("bot_latency_ms", "REAL"),
-                ("network_latency_ms", "REAL"),
-                ("build_up", "TEXT"),
-                ("strategy", "TEXT"),
-            ]:
-                try:
-                    self._connection.execute(f"ALTER TABLE strategy_trades ADD COLUMN {col_name} {col_type}")
-                except Exception:
-                    pass
-
             self._connection.execute(
                 """
                 INSERT OR REPLACE INTO strategy_trades (
