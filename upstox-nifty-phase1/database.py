@@ -996,6 +996,19 @@ class MarketDatabase:
 
     def save_premarket_lock(self, date: str, underlying_key: str, locked_list: list[dict[str, Any]]) -> None:
         with self._lock:
+            existing = self._connection.execute(
+                "SELECT locked_json FROM premarket_locks WHERE date = ? AND underlying_key = ?",
+                (date, underlying_key),
+            ).fetchone()
+            if existing and existing[0]:
+                try:
+                    prev_list = json.loads(existing[0] or "[]")
+                except Exception:
+                    prev_list = []
+                prev_has_valid = any(float(x.get("ref_ltp") or 0.0) > 0.0 for x in prev_list if isinstance(x, dict))
+                new_has_valid = any(float(x.get("ref_ltp") or 0.0) > 0.0 for x in locked_list if isinstance(x, dict))
+                if prev_has_valid or (prev_list and not new_has_valid):
+                    return
             now_ms = int(time.time() * 1000)
             self._connection.execute(
                 """
@@ -1040,6 +1053,17 @@ class MarketDatabase:
     ) -> None:
         """Persists the 09:15 baseline snapshot to prevent fallback resets on mid-day restart."""
         with self._lock:
+            existing = self._connection.execute(
+                "SELECT ce_baseline_sum, pe_baseline_sum FROM baseline_snapshots WHERE date = ? AND underlying_key = ?",
+                (date, underlying_key),
+            ).fetchone()
+            if existing:
+                prev_ce = float(existing[0] or 0.0)
+                prev_pe = float(existing[1] or 0.0)
+                if prev_ce > 0.0 and prev_pe > 0.0:
+                    return
+                if (prev_ce > 0.0 or prev_pe > 0.0) and float(ce_baseline_sum or 0.0) <= 0.0 and float(pe_baseline_sum or 0.0) <= 0.0:
+                    return
             now_ms = int(time.time() * 1000)
             prices_json = json.dumps(baseline_prices or {})
             self._connection.execute(

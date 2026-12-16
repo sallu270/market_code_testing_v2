@@ -2402,12 +2402,13 @@ class GapEntryStrategyEngine:
         total_qty = lots * lot_sz
 
         now_dt = datetime.now(IST)
-        trade_id = f"SUM-{now_dt.strftime('%m%d%H%M%S')}-{self._trade_counter}"
+        fill_dt, fill_ms = self._market_fill_dt(now_dt, trigger_ms)
+        trade_id = f"SUM-{fill_dt.strftime('%m%d%H%M%S')}-{self._trade_counter}"
         self._trade_counter += 1
 
         trade = {
             "trade_id": trade_id,
-            "trade_date": now_dt.strftime("%Y-%m-%d"),
+            "trade_date": fill_dt.strftime("%Y-%m-%d"),
             "strategy": "SUM_SIGNAL",
             "entry_path": "SUM_SIGNAL",
             "stop_loss_price": sl_price,
@@ -2419,9 +2420,9 @@ class GapEntryStrategyEngine:
             "strike": winner.get("strike"),
             "lots": lots,
             "lot_size": total_qty,
-            "entry_time_ist": now_dt.strftime("%H:%M:%S.%f")[:-3],
+            "entry_time_ist": fill_dt.strftime("%H:%M:%S.%f")[:-3],
             "entry_price": entry_price,
-            "entry_timestamp_ms": int(time.time() * 1000),
+            "entry_timestamp_ms": fill_ms,
             "exit_time_ist": None,
             "exit_price": None,
             "exit_timestamp_ms": None,
@@ -2810,6 +2811,16 @@ class GapEntryStrategyEngine:
         if offset_ms == 0.0:
             return base_dt
         return datetime.fromtimestamp((base_dt.timestamp() * 1000.0 + offset_ms) / 1000.0, IST)
+
+    def _market_fill_dt(self, fallback_dt: datetime, market_ms: int | None = None) -> tuple[datetime, int]:
+        """Aligns live fill timestamps with the exchange tick clock so post-open fills never log < 09:15:00."""
+        fallback_ms = int(round(fallback_dt.timestamp() * 1000.0))
+        if self.re_eval_min_interval_sec > 0 and market_ms:
+            today_midnight_ms = int(fallback_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+            if int(market_ms) >= today_midnight_ms:
+                fill_ms = max(fallback_ms, int(market_ms))
+                return datetime.fromtimestamp(fill_ms / 1000.0, IST), fill_ms
+        return fallback_dt, fallback_ms
 
     def on_tick(self, tick: dict[str, Any]) -> dict[str, Any] | None:
         """
@@ -3307,9 +3318,8 @@ class GapEntryStrategyEngine:
                 bot_latency_ms = 0.15
             net_latency_ms = 0.0
 
-            order_now_dt = self.exchange_now_dt()
+            order_now_dt, order_ms = self._market_fill_dt(self.exchange_now_dt(), trigger_ms)
             order_time_str = order_now_dt.strftime("%H:%M:%S.%f")[:-3]
-            order_ms = int(round(order_now_dt.timestamp() * 1000.0))
             today_str = order_now_dt.strftime("%Y-%m-%d")
             trade_id = f"GAP-{order_now_dt.strftime('%m%d%H%M%S')}-{self._trade_counter}"
             self._trade_counter += 1
@@ -3523,12 +3533,13 @@ class GapEntryStrategyEngine:
         trigger_price: float | None = None,
         sl_level: float | None = None,
     ) -> dict[str, Any]:
-        now_dt = datetime.now(IST)
-        exit_time_str = now_dt.strftime("%H:%M:%S.%f")[:-3]
-        exit_ms = int(time.time() * 1000)
-
         inst_key = pos["instrument_key"]
         cached = self.hot_cache.get(inst_key)
+        now_dt, exit_ms = self._market_fill_dt(
+            self.exchange_now_dt(),
+            cached.get("last_trade_ms") if cached else None,
+        )
+        exit_time_str = now_dt.strftime("%H:%M:%S.%f")[:-3]
         bid = float(cached.get("bid_price") or 0.0) if cached else 0.0
         ask = float(cached.get("ask_price") or 0.0) if cached else 0.0
         ltp = float(cached.get("ltp") or 0.0) if cached else 0.0
