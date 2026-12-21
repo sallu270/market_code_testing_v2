@@ -1148,7 +1148,7 @@
     if (!reason) return '<span class="badge-exit">-</span>';
     const r = String(reason).toUpperCase();
     if (r.includes('TRAILING') || r.includes('TSL')) {
-      return '<span class="badge-exit badge-exit-tsl">TRAILING SL</span>';
+      return '<span class="badgZZe-exit badge-exit-tsl">TRAILING SL</span>';
     }
     if (r.includes('STOP_LOSS') || r.includes('SL')) {
       return '<span class="badge-exit badge-exit-sl">SL 20%</span>';

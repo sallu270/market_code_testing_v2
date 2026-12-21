@@ -2401,8 +2401,8 @@ class GapEntryStrategyEngine:
         lot_sz = idx_st.get("lot_size") or (self.index_lot_sizes.get(underlying_key, self.lot_size) if not is_stock else 100)
         total_qty = lots * lot_sz
 
-        now_dt = datetime.now(IST)
-        fill_dt, fill_ms = self._market_fill_dt(now_dt, trigger_ms)
+        now_dt = self.exchange_now_dt()
+        fill_dt, fill_ms = self._market_fill_dt(now_dt, winner.get("last_trade_ms"))
         trade_id = f"SUM-{fill_dt.strftime('%m%d%H%M%S')}-{self._trade_counter}"
         self._trade_counter += 1
 
