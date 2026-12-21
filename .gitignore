@@ -21,14 +21,6 @@ __pycache__/
 *.env
 **/.env
 
-# Documentation & Office files
-docx/
-*.docx
-**/*.docx
-*.md
-**/*.md
-!README.md
-!**/README.md
 
 
 # Database backups
